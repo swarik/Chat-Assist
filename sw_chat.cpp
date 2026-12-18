@@ -38,7 +38,7 @@
 
 using json = nlohmann::json;
 // ─────────────────────────── Версия ───────────────────────────
-#define APP_VERSION "1.4.92"
+#define APP_VERSION "1.4.93"
 
 
 // Emoji_Presentation: всегда отображается как emoji (ширина 2)
@@ -207,6 +207,28 @@ static std::string get_home_dir() {
 #define RL_HIST_MAX_CHARS   2000
 #define MAX_BASH_CHAIN      7
 
+// ─────────────── Субагенты ───────────────
+// Фича включена по умолчанию. Выключить: /subagent off или SUBAGENT_ALLOW=0 в конфиге.
+#define SUBAGENT_MAX_DEPTH      2   // 1=субагент, 2=суб-субагент; 0=запретить
+#define SUBAGENT_MAX_RUNNING    3
+#define SUBAGENT_LOG_MAX_BYTES  2000000
+static bool g_subagent_enabled = true;
+static std::string SUBAGENTS_ROOT;
+static const char* SUBAGENT_PREFIX = "You are a subagent spawned by another session. ";
+
+static std::string subagent_prompt_suffix() {
+    return std::string("\n\n## СУБАГЕНТЫ (фоновые агенты)\n")
+        + "Запуск фонового агента — отдельным блоком:\n"
+        + "```subagent\n"
+        + "{\"agent\":\"general\",\"description\":\"3-5 слов\",\"prompt\":\"вся задача и весь нужный контекст\"}\n"
+        + "```\n"
+        + "Он работает в своём контексте; ответ придёт отдельным сообщением. Не жди, не опрашивай и не дублируй его работу: займись непересекающимся или коротко скажи, что запустил, и закончи ход. "
+        + "Продолжение — тот же блок с \"session_id\". Глубина вложенности — до 2 (субагент и суб-субагент).\n";
+}
+static std::string g_subagent_self_id;        // "root:<session>" у корня, id у ребёнка
+static std::string g_subagent_self_depth_id;  // то же значение для проверки глубины
+static bool g_subagent_headless = false;      // true внутри --subagent
+
 #define MAX_MESSAGES        2000
 #define DEFAULT_TEMPERATURE 0.7
 #define DEFAULT_MAX_TOKENS  4096
@@ -218,6 +240,16 @@ static std::string get_home_dir() {
 // Сервер может ответить 100 Continue и замолчать: общий таймаут 420 с
 // означал бы «висит, пока не нажмут Ctrl+C». Рвём по тишине.
 #define CURL_STALL_TIMEOUT_S      90L
+// Шаг 4: явная тишина. first-byte — сколько ждём первый байт ответа,
+// idle — сколько ждём следующий кусок после того, как ответ начался.
+// LOW_SPEED ловит только «медленнее 1 байт/с»; сервер, отдающий 2 байта
+// в секунду, не ловится ничем. Эти два лимита — про тишину, не про скорость.
+#ifndef CURL_FIRST_BYTE_TIMEOUT_S
+#define CURL_FIRST_BYTE_TIMEOUT_S 90L
+#endif
+#ifndef CURL_IDLE_TIMEOUT_S
+#define CURL_IDLE_TIMEOUT_S       60L
+#endif
 #define API_MAX_RETRIES           3
 #define API_RETRY_BACKOFF_S       2
 #define API_MAX_RETRY_AFTER_S     60
@@ -289,6 +321,19 @@ struct ChatSession {
 };
 
 static ChatSession G;
+
+// ── Предобъявления субагентов (определения ниже, перед main) ──
+static std::string subagent_spawn(const std::string& agent,
+                                  const std::string& description,
+                                  const std::string& prompt,
+                                  const std::string& model,
+                                  const std::string& session_id,
+                                  const std::string& parent_id,
+                                  const std::string& parent_depth_id,
+                                  std::string& err);
+static std::string subagent_handle_blocks(const std::string& answer);
+static std::string subagent_collect_reports(const std::string& parent_id);
+static int subagent_headless(const std::string& dir);
 
 // ───────── /undo снапшоты ─────────
 static std::vector<std::vector<json>> g_undo_stack;
@@ -1930,9 +1975,56 @@ static size_t WriteCallback(void *contents, size_t size, size_t nmemb, void *use
 // Progress-колбэк libcurl: вызывается регулярно (в т.ч. в фазе ожидания
 // соединения/первого байта). Возврат != 0 немедленно прерывает transfer.
 // Это основной способ отреагировать на Ctrl+C до прихода данных.
-static int curl_progress_cb(void* /*clientp*/, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/,
+// Состояние одного HTTP-обмена. Живёт в do_attempt, но progress-колбэк
+// глобальный — поэтому struct вынесен наружу и передаётся через XFERINFODATA.
+struct StreamState {
+    std::string full_content;
+    bool header_cleared = false;
+    int retry_after = -1;   // из заголовка Retry-After, если сервер прислал
+    // Шаг 4: учёт тишины.
+    std::chrono::steady_clock::time_point started_at;
+    std::chrono::steady_clock::time_point last_progress_at;
+    bool got_any = false;        // хоть один байт (заголовок или тело)
+    bool timed_out = false;      // обрыв сделан нашим таймаутом, не Ctrl+C
+    const char* timeout_reason = nullptr;
+
+    void reset() {
+        full_content.clear();
+        header_cleared = false;
+        retry_after = -1;
+        got_any = false;
+        timed_out = false;
+        timeout_reason = nullptr;
+        started_at = std::chrono::steady_clock::now();
+        last_progress_at = started_at;
+    }
+    void note_progress() {
+        got_any = true;
+        last_progress_at = std::chrono::steady_clock::now();
+    }
+};
+
+static int curl_progress_cb(void* clientp, curl_off_t /*dltotal*/, curl_off_t /*dlnow*/,
                             curl_off_t /*ultotal*/, curl_off_t /*ulnow*/) {
-    return g_stream_abort ? 1 : 0;
+    if (g_stream_abort) return 1;
+    StreamState* st = static_cast<StreamState*>(clientp);
+    if (!st) return 0;
+    const auto now = std::chrono::steady_clock::now();
+    const long since_start = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::seconds>(now - st->started_at).count());
+    const long since_progress = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::seconds>(now - st->last_progress_at).count());
+    if (!st->got_any && since_start >= CURL_FIRST_BYTE_TIMEOUT_S) {
+        st->timed_out = true;
+        st->timeout_reason = "first-byte";
+        return 1;
+    }
+    if (st->got_any && since_progress >= CURL_IDLE_TIMEOUT_S) {
+        st->timed_out = true;
+        st->timeout_reason = "idle";
+        return 1;
+    }
+    return 0;
 }
 
 // RAII для popen: Pike/Pclose. Гарантирует pclose даже при раннем return.
@@ -2070,6 +2162,9 @@ static void init_paths() {
     READLINE_HIST_FILE = CONFIG_DIR + "/.readline_history";
     MODELS_CACHE_FILE = CONFIG_DIR + "/models.json";
     ensure_dir(CONFIG_DIR); ensure_dir(SESSIONS_DIR);
+    SUBAGENTS_ROOT = CONFIG_DIR + "/subagents";
+    ensure_dir(SUBAGENTS_ROOT);
+    chmod(SUBAGENTS_ROOT.c_str(), 0700);
     G.history_file = HISTORY_FILE;
 }
 static std::string normalize_api_base(std::string u) {
@@ -2857,14 +2952,189 @@ static json compatible_model_request(json j, int stage,
     return j;
 }
 
+// ── Сборка запроса отдельно от отправки (шаг 3 по ~/tmp/OC.txt) ──
+// Смысл: то, что уходит в сеть, можно собрать и проверить без сети.
+// build_request_payload — тело из модели и сообщений; build_api_request — URL,
+// заголовки и сериализованное тело. Отправка остаётся в do_api_request.
+struct ApiRequestPlan {
+    std::string url;
+    std::vector<std::string> headers;
+    std::string body;
+    bool anthropic = false;
+    bool ok = false;
+    std::string error;
+};
+
+static std::string build_api_url(const std::string& api_base, bool anthropic) {
+    return api_base + (anthropic ? "/v1/messages" : "/v1/chat/completions");
+}
+
+static std::vector<std::string> build_api_headers(const std::string& api_key, bool anthropic) {
+    std::vector<std::string> hs;
+    hs.push_back("Content-Type: application/json");
+    if (anthropic) {
+        hs.push_back("x-api-key: " + api_key);
+        hs.push_back("anthropic-version: 2023-06-01");
+    } else {
+        hs.push_back("Authorization: Bearer " + api_key);
+        // FIX(1.4.91): без этого curl ждёт 100-continue до секунды и сервер
+        // успевает ответить 100 и замолчать.
+        hs.push_back("Expect:");
+    }
+    return hs;
+}
+
+static ApiRequestPlan build_api_request(const std::string& model,
+                                        const json& payload,
+                                        const std::string& api_base,
+                                        const std::string& api_key) {
+    ApiRequestPlan plan;
+    if (api_key.empty()) { plan.error = "пустой API-ключ"; return plan; }
+    const ModelRouteProfile profile = model_route_profile(model);
+    plan.anthropic = (profile.protocol == ModelProtocol::Anthropic);
+    plan.url = build_api_url(api_base, plan.anthropic);
+    plan.headers = build_api_headers(api_key, plan.anthropic);
+    plan.body = payload.dump(-1, ' ', false, json::error_handler_t::replace);
+    plan.ok = true;
+    return plan;
+}
+
+// ── Классификация ошибок API (шаг 2 по ~/tmp/OC.txt, образцы в ~/tmp/sw_chat_fixtures) ──
+// Порядок важен: 302.ai кладёт смысл в error.err_code, и статус бывает противоположен ему.
+// Пример из образцов: bad_format — ошибка запроса, но HTTP 500 (-10003). Повторять нельзя.
+enum class ErrorKind {
+    None,
+    Auth,          // 401/403, err_code -10002
+    NoMoney,       // 402
+    BadRequest,    // -10003 (в т.ч. под маской HTTP 500)
+    UnknownModel,  // -10026, обычно 404
+    RateLimit,     // 429
+    ServerBusy,    // 5xx без известного err_code
+    GatewayHtml,   // HTML вместо JSON
+    OtherHttp,     // прочие не-200
+    NetworkDns,    // curl 5, 6
+    NetworkConnect,// curl 7
+    Timeout,       // curl 28
+    NetworkOther   // прочие curl-ошибки
+};
+
+static const char* error_kind_name(ErrorKind k) {
+    switch (k) {
+        case ErrorKind::None:           return "none";
+        case ErrorKind::Auth:           return "auth";
+        case ErrorKind::NoMoney:        return "no_money";
+        case ErrorKind::BadRequest:     return "bad_request";
+        case ErrorKind::UnknownModel:   return "unknown_model";
+        case ErrorKind::RateLimit:      return "rate_limit";
+        case ErrorKind::ServerBusy:     return "server_busy";
+        case ErrorKind::GatewayHtml:    return "gateway_html";
+        case ErrorKind::OtherHttp:      return "other_http";
+        case ErrorKind::NetworkDns:     return "network_dns";
+        case ErrorKind::NetworkConnect: return "network_connect";
+        case ErrorKind::Timeout:        return "timeout";
+        case ErrorKind::NetworkOther:   return "network_other";
+    }
+    return "unknown";
+}
+
+// err_code из тела; 0, если тела нет или оно не разобралось.
+static int extract_err_code(const std::string& body) {
+    if (body.empty()) return 0;
+    json bj = json::parse(body, nullptr, false);
+    if (bj.is_discarded() || !bj.is_object()) return 0;
+    if (!bj.contains("error") || !bj["error"].is_object()) return 0;
+    const json& e = bj["error"];
+    if (e.contains("err_code") && e["err_code"].is_number_integer())
+        return e["err_code"].get<int>();
+    return 0;
+}
+
+static bool body_looks_html(const std::string& body) {
+    std::string head = body.substr(0, 256);
+    for (char& ch : head) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return head.find("<!doctype") != std::string::npos || head.find("<html") != std::string::npos;
+}
+
+// curl_code == 0 — ответ получен, смотрим статус и тело.
+static ErrorKind classify_error(long http_code, long curl_code, const std::string& body) {
+    if (curl_code != 0) {
+        switch (curl_code) {
+            case 5: case 6: return ErrorKind::NetworkDns;
+            case 7:         return ErrorKind::NetworkConnect;
+            case 28:        return ErrorKind::Timeout;
+            default:        return ErrorKind::NetworkOther;
+        }
+    }
+    if (body_looks_html(body)) return ErrorKind::GatewayHtml;
+    const int ec = extract_err_code(body);
+    if (ec == -10002) return ErrorKind::Auth;
+    if (ec == -10003) return ErrorKind::BadRequest;
+    if (ec == -10026) return ErrorKind::UnknownModel;
+    if (http_code == 401 || http_code == 403) return ErrorKind::Auth;
+    if (http_code == 402) return ErrorKind::NoMoney;
+    if (http_code == 429) return ErrorKind::RateLimit;
+    if (http_code >= 500 && http_code < 600) return ErrorKind::ServerBusy;
+    if (http_code != 200) return ErrorKind::OtherHttp;
+    return ErrorKind::None;
+}
+
+// Решение о повторе. Опирается на classify_error: 302.ai маскирует ошибку
+// запроса под HTTP 500 (err_code -10003), и повторять её нельзя — это жжёт квоту.
+// Частичный ответ не повторяем: команды из него уже могли выполниться.
+static bool should_retry_request(long http_code, long curl_code,
+                                 const std::string& body, bool partial_answer) {
+    if (curl_code == CURLE_COULDNT_CONNECT) return true;
+    if (curl_code == CURLE_OPERATION_TIMEDOUT && !partial_answer) return true;
+    if (http_code == 429 || http_code == 408) return true;
+    if (http_code >= 500 && http_code < 600)
+        return classify_error(http_code, curl_code, body) != ErrorKind::BadRequest;
+    return false;
+}
+
+// Что делать при данном виде ошибки. Одна точка правды: и HTTP-ветка,
+// и сетевые ошибки, и финальное сообщение берут текст отсюда.
+static const char* error_hint(ErrorKind k) {
+    switch (k) {
+        case ErrorKind::Auth:
+            return "Ключ 302.ai отклонён: ~/.config/302_key или 302_API_KEY";
+        case ErrorKind::NoMoney:
+            return "На счету 302.ai закончились средства: /balance";
+        case ErrorKind::BadRequest:
+            return "Параметры запроса отклонены: проверьте /model, /temp, /maxtokens и /reasoning";
+        case ErrorKind::UnknownModel:
+            return "Модель не существует или не поддерживается: /models, затем /model";
+        case ErrorKind::RateLimit:
+            return "Слишком часто: подождите, повторы уже с паузой";
+        case ErrorKind::ServerBusy:
+            return "Сервер провайдера перегружен: повторяю, если не помогло — смените модель";
+        case ErrorKind::GatewayHtml:
+            return "Вместо JSON пришла HTML-страница шлюза: проверьте /apibase и сеть";
+        case ErrorKind::NetworkDns:
+            return "Не разрешается имя хоста: проверьте сеть и /apibase";
+        case ErrorKind::NetworkConnect:
+            return "Нет соединения с сервером: проверьте сеть и /apibase";
+        case ErrorKind::Timeout:
+            return "Сервер не ответил вовремя: повторите позже или смените модель";
+        case ErrorKind::OtherHttp:
+            return "Неожиданный ответ сервера: см. сырой ответ (/debug on)";
+        case ErrorKind::NetworkOther:
+            return "Сетевая ошибка: проверьте соединение";
+        case ErrorKind::None:
+            return "";
+    }
+    return "";
+}
+
 // DUMP-ALL: сырой ответ API пишем при ЛЮБОМ исходе (curl error, не-200,
 // прерывание), не только при 200. Иначе рецидив пустого вывода уходит без следа.
-static void dump_raw_any(const std::string& body, long http_code, const char* tag) {
+static void dump_raw_any(const std::string& body, long http_code, const char* tag,
+                          ErrorKind kind = ErrorKind::None) {
     if (!G.debug_raw) return;
     try {
         std::ofstream df(get_home_dir() + "/tmp/api_raw.json");
         if (df.is_open()) {
             df << "{\"_tag\":\"" << tag << "\",\"_http\":" << http_code
+               << ",\"_error_kind\":\"" << error_kind_name(kind) << "\""
                << ",\"_body\":";
             json bj = json::parse(body, nullptr, false);
             if (bj.is_discarded()) df << json(body).dump();
@@ -2929,6 +3199,14 @@ static bool has_nochain_marker(const std::string& code) {
 
 std::string do_api_request(bool &aborted) {
     aborted = false;
+    // Отчёты завершённых субагентов этому агенту — как synthetic user-сообщение.
+    {
+        std::string reports = subagent_collect_reports(g_subagent_self_id);
+        if (!reports.empty()) {
+            G.messages.push_back({{"role", "user"},
+                {"content", clamp_message_content(std::string("[Отчёты фоновых субагентов]:") + reports)}});
+        }
+    }
     std::string api_key = get_api_key();
     if (api_key.empty()) return "";
     CurlPtr curl_owner(curl_easy_init());
@@ -2990,15 +3268,10 @@ std::string do_api_request(bool &aborted) {
     }
     struct curl_slist *anthropic_headers = anthropic_headers_owner.get();
 
-    struct StreamState {
-        std::string full_content;
-        bool header_cleared;
-        int retry_after = -1;   // из заголовка Retry-After, если сервер прислал
-    };
-
     auto header_cb = [](char* buffer, size_t size, size_t nitems, void* userp) -> size_t {
         size_t total = size * nitems;
         StreamState* st = static_cast<StreamState*>(userp);
+        st->note_progress();
         const std::string key = "retry-after:";
         if (total >= key.size()) {
             std::string lower;
@@ -3020,6 +3293,7 @@ std::string do_api_request(bool &aborted) {
         if (g_stream_abort) return 0;
         size_t total = size * nmemb;
         StreamState* st = static_cast<StreamState*>(userp);
+        st->note_progress();
         if (!st->header_cleared) {
             st->header_cleared = true;
             spinner_stop();
@@ -3037,23 +3311,28 @@ std::string do_api_request(bool &aborted) {
 
     auto do_attempt = [&](const std::string& model_name, std::string& body_out,
                           long& http_out, CURLcode& curl_out) -> bool {
-        StreamState st = {"", false, -1};
+        StreamState st;
+        st.reset();
         const ModelRouteProfile profile = model_route_profile(model_name);
-        const bool anthropic = profile.protocol == ModelProtocol::Anthropic;
-        const std::string request_url = api_base +
-            (anthropic ? "/v1/messages" : "/v1/chat/completions");
-        struct curl_slist* request_headers =
-            anthropic ? anthropic_headers : headers;
         const json baseLocal = make_model_request(model_name, messages_out);
         json jLocal = baseLocal;
-        std::string jsonLocal = jLocal.dump(-1, ' ', false, json::error_handler_t::replace);
+        ApiRequestPlan plan = build_api_request(model_name, jLocal, api_base, api_key);
+        if (!plan.ok) {
+            http_out = 0; curl_out = CURLE_FAILED_INIT; body_out.clear();
+            return false;
+        }
+        const std::string request_url = plan.url;
+        std::string jsonLocal = plan.body;
+        struct curl_slist* request_headers = nullptr;
+        for (const auto& h : plan.headers)
+            request_headers = curl_slist_append(request_headers, h.c_str());
+        SlistPtr request_headers_owner(request_headers);
+        request_headers = request_headers_owner.get();
 
         int retries = API_MAX_RETRIES; long backoff = API_RETRY_BACKOFF_S; bool ok = false;
         int compatibility_stage = 0;
         while (retries-- > 0) {
-            st.full_content.clear();
-            st.retry_after = -1;
-            st.header_cleared = false;
+            st.reset();
             curl_easy_setopt(curl, CURLOPT_URL, request_url.c_str());
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonLocal.c_str());
             curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(jsonLocal.size()));
@@ -3075,11 +3354,23 @@ std::string do_api_request(bool &aborted) {
             // по Ctrl+C ещё до прихода первых байт ответа.
             curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
             curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curl_progress_cb);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &st);
             spinner_start(model_name);
             CURLcode r = curl_easy_perform(curl);
             spinner_stop();
             long hc = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &hc);
+            // Шаг 4: наш progress-колбэк прерывает обмен через return 1, и libcurl
+            // сообщает CURLE_ABORTED_BY_CALLBACK. Это таймаут тишины, а не Ctrl+C,
+            // и для решения о повторе он должен выглядеть как таймаут.
+            if (st.timed_out && r == CURLE_ABORTED_BY_CALLBACK) {
+                r = CURLE_OPERATION_TIMEDOUT;
+                if (!is_compact())
+                    std::cout << C_YELLOW << "[таймаут: "
+                              << (st.timeout_reason ? st.timeout_reason : "silence")
+                              << ", получено " << st.full_content.size() << " Б]"
+                              << C_RESET << std::endl;
+            }
             if (hc == 200 && r == CURLE_OK) {
                 http_out = hc; curl_out = r; body_out = st.full_content;
                 ok = true; break;
@@ -3104,8 +3395,9 @@ std::string do_api_request(bool &aborted) {
                 }
                 if (changed) {
                     jLocal = candidate;
-                    jsonLocal = jLocal.dump(-1, ' ', false,
-                        json::error_handler_t::replace);
+                    ApiRequestPlan compat_plan = build_api_request(model_name, jLocal, api_base, api_key);
+                    if (!compat_plan.ok) { http_out = hc; curl_out = r; body_out = st.full_content; break; }
+                    jsonLocal = compat_plan.body;
                     // Совместимый повтор не должен съедать сетевой retry.
                     ++retries;
                     if (!is_compact())
@@ -3119,9 +3411,8 @@ std::string do_api_request(bool &aborted) {
             // Запрос дошёл, модель работала; повтор заставит её сделать то же ещё раз
             // (для bash-блоков это буквальное двойное выполнение команд).
             const bool partial_answer = !st.full_content.empty();
-            bool retryable = (r == CURLE_COULDNT_CONNECT ||
-                              (r == CURLE_OPERATION_TIMEDOUT && !partial_answer) ||
-                              (hc >= 500 && hc < 600) || hc == 429 || hc == 408);
+            const bool retryable = should_retry_request(hc, static_cast<long>(r),
+                                                        st.full_content, partial_answer);
             if (partial_answer && r == CURLE_OPERATION_TIMEDOUT) {
                 if (!is_compact())
                     std::cout << C_YELLOW
@@ -3136,8 +3427,11 @@ std::string do_api_request(bool &aborted) {
             long wait_s = backoff;
             if (st.retry_after > 0 && st.retry_after <= API_MAX_RETRY_AFTER_S) wait_s = st.retry_after;
             if (!is_compact())
-                std::cout << "\r\033[2K" << C_YELLOW << "[Ошибка сети, повтор через "
-                          << wait_s << "с... (Ctrl+C — отмена)]" << C_RESET << std::flush;
+                std::cout << "\r\033[2K" << C_YELLOW << "["
+                          << error_kind_name(classify_error(hc, static_cast<long>(r),
+                                                            st.full_content))
+                          << ": повтор через " << wait_s
+                          << "с... (Ctrl+C — отмена)]" << C_RESET << std::flush;
             // Дробим паузу на слайсы по 200 мс — Ctrl+C прерывает ожидание сразу.
             {
                 bool aborted_wait = false;
@@ -3237,16 +3531,22 @@ std::string do_api_request(bool &aborted) {
         if (!is_compact()) std::cout << "\n" << C_YELLOW << "[Запрос прерван]" << C_RESET << std::endl;
         return "";
     }
-    if (res != CURLE_OK) { dump_raw_any(state.full_content, http_code, "curl_error"); std::cerr << C_RED << "curl: " << curl_easy_strerror(res) << C_RESET << std::endl; return ""; }
+    if (res != CURLE_OK) {
+        ErrorKind ek = classify_error(http_code, static_cast<long>(res), state.full_content);
+        dump_raw_any(state.full_content, http_code, "curl_error", ek);
+        std::cerr << C_RED << "curl: " << curl_easy_strerror(res)
+                  << " [ошибка: " << error_kind_name(ek) << "]" << C_RESET << std::endl;
+        if (const char* h = error_hint(ek); h && *h)
+            std::cerr << C_YELLOW << "[" << h << "]" << C_RESET << std::endl;
+        return "";
+    }
     if (http_code != 200) {
-        dump_raw_any(state.full_content, http_code, "http_non200");
-        std::cerr << C_RED << "[HTTP " << http_code << "] "
+        ErrorKind ek = classify_error(http_code, 0, state.full_content);
+        dump_raw_any(state.full_content, http_code, "http_non200", ek);
+        std::cerr << C_RED << "[HTTP " << http_code << " / " << error_kind_name(ek) << "] "
                   << state.full_content.substr(0, 300) << C_RESET << std::endl;
-        if (state.full_content.find("-10003") != std::string::npos)
-            std::cerr << C_YELLOW
-                      << "[Параметры модели отклонены 302.ai: проверьте /model, /temp, "
-                      << "/maxtokens и /reasoning]"
-                      << C_RESET << std::endl;
+        if (const char* h = error_hint(ek); h && *h)
+            std::cerr << C_YELLOW << "[" << h << "]" << C_RESET << std::endl;
         return "";
     }
 
@@ -3619,6 +3919,15 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
 
     // В контекст сохраняем весь ответ целиком (leftover будет показан после результатов)
     G.messages.push_back({{"role", "assistant"}, {"content", content}});
+
+    // ── Блоки subagent: запуск детей, результат уйдёт модели в цепочке ──
+    {
+        std::string subres = subagent_handle_blocks(content);
+        if (!subres.empty()) {
+            if (!cmd_result.empty()) cmd_result += "\n---\n";
+            cmd_result += subres;
+        }
+    }
 
     // Цикл: если были bash-результаты, отправляем модели
     bool chain_error = false, chain_aborted_flag = false;
@@ -5122,9 +5431,68 @@ static int voice_prefill_hook() {
 }
 
 
+
+// ── Автопробуждение от субагентов (readline event hook) ─────────────────
+static bool subagent_meta_read(const std::string& dir, json& meta);
+static bool subagent_pid_alive(long pid);
+
+static bool g_sub_wake_seen  = false;
+static bool g_sub_wake_ready = false;
+static long long g_sub_wake_last_ms = 0;
+
+static long long sub_wake_now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+// Вызывается readline, пока ждём ввод. Буфер пользователя НЕ трогает.
+static int subagent_reports_hook() {
+    if (g_subagent_self_id.empty() || g_sub_wake_ready) return 0;
+    bool typing = (rl_line_buffer && rl_line_buffer[0] != '\0');
+    if (g_sub_wake_seen && typing) return 0;
+
+    if (!g_sub_wake_seen) {
+        long long now = sub_wake_now_ms();
+        if (now - g_sub_wake_last_ms < 500) return 0;
+        g_sub_wake_last_ms = now;
+        bool ready = false;
+        DIR* d = opendir(SUBAGENTS_ROOT.c_str());
+        if (d) {
+            struct dirent* e;
+            while ((e = readdir(d))) {
+                if (e->d_name[0] == '.') continue;
+                json meta;
+                if (!subagent_meta_read(SUBAGENTS_ROOT + "/" + e->d_name, meta)) continue;
+                if (meta.value("parent_id", std::string()) != g_subagent_self_id) continue;
+                if (meta.value("delivered", false)) continue;
+                std::string st = meta.value("status", std::string());
+                if (st == "running" && subagent_pid_alive(meta.value("pid", 0L))) continue;
+                ready = true;
+                break;
+            }
+            closedir(d);
+        }
+        if (!ready) return 0;
+        g_sub_wake_seen = true;
+    }
+
+    if (typing) return 0;
+    g_sub_wake_ready = true;
+    rl_save_prompt();
+    std::fputs("\n[субагент завершил работу — беру отчёт в работу]\n", stdout);
+    std::fflush(stdout);
+    rl_restore_prompt();
+    rl_redisplay();
+    rl_done = 1;
+    return 0;
+}
+
 static bool get_user_input(std::string &out) {
     std::string result;
     bool first_line = true;
+    g_sub_wake_seen  = false;
+    g_sub_wake_ready = false;
     // bool multiline = false; // БАГ 7: переменная объявлялась но нигде не читалась
     int  line_num   = 1;
 
@@ -5167,7 +5535,9 @@ static bool get_user_input(std::string &out) {
 
         std::cout.flush(); fflush(stdout); // Сброс буферов перед readline
         rl_startup_hook = voice_prefill_hook;
+        rl_event_hook = subagent_reports_hook;
         char *line = readline(prompt.c_str());
+        rl_event_hook = nullptr;
         std::cout << C_RESET;  // сброс цвета ввода пользователя
         rl_startup_hook = nullptr;
         g_rl_prefill.clear();
@@ -5377,6 +5747,357 @@ static void cmd_voice(const std::string& arg) {
 }
 
 // ─────────────────────────── main ────────────────────────────
+
+// ─────────────────────────── Субагенты ───────────────────────
+// Дочерний процесс sw_chat --subagent <каталог>. Свой контекст, своя история,
+// отчёт родителю через result.txt. Глубина ограничена SUBAGENT_MAX_DEPTH.
+
+static std::string subagent_now_iso() {
+    time_t t = time(nullptr);
+    struct tm tmv; localtime_r(&t, &tmv);
+    char buf[32]; strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    return std::string(buf);
+}
+static bool subagent_meta_write(const std::string& dir, const json& meta) {
+    return atomic_write_file(dir + "/meta.json", meta.dump(2, ' ', false, json::error_handler_t::replace));
+}
+static bool subagent_meta_read(const std::string& dir, json& meta) {
+    std::ifstream f(dir + "/meta.json");
+    if (!f.is_open()) return false;
+    try { std::string c((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+          meta = json::parse(c); return true; } catch (...) { return false; }
+}
+static bool subagent_pid_alive(long pid) {
+    if (pid <= 0) return false;
+    if (kill(static_cast<pid_t>(pid), 0) == 0) return true;
+    return errno == EPERM;
+}
+// 0 — пользователь, 1 — субагент, 2 — суб-субагент.
+static int subagent_depth_of(const std::string& parent_depth_id) {
+    int depth = 0;
+    std::string cur = parent_depth_id;
+    for (int guard = 0; guard < 16 && !cur.empty(); ++guard) {
+        if (cur.rfind("root:", 0) == 0) return depth;
+        json meta;
+        if (!subagent_meta_read(SUBAGENTS_ROOT + "/" + cur, meta)) return depth;
+        cur = meta.value("parent_id", std::string());
+        depth++;
+    }
+    return depth;
+}
+static void subagent_log(const std::string& dir, const std::string& line) {
+    std::string p = dir + "/log.txt";
+    struct stat st;
+    if (stat(p.c_str(), &st) == 0 && st.st_size > SUBAGENT_LOG_MAX_BYTES) return;
+    std::ofstream f(p, std::ios::app);
+    if (f.is_open()) f << "[" << subagent_now_iso() << "] " << line << "\n";
+}
+static void subagent_count_running(int& running) {
+    running = 0;
+    DIR* d = opendir(SUBAGENTS_ROOT.c_str());
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        json m2;
+        if (subagent_meta_read(SUBAGENTS_ROOT + "/" + e->d_name, m2) &&
+            m2.value("status", std::string()) == "running" &&
+            subagent_pid_alive(m2.value("pid", 0L))) running++;
+    }
+    closedir(d);
+}
+static void subagent_fork_child(const std::string& self, const std::string& dir, json& meta) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) { dup2(devnull, 0); dup2(devnull, 1); dup2(devnull, 2); if (devnull > 2) close(devnull); }
+        execl(self.c_str(), self.c_str(), "--subagent", dir.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    meta["pid"] = static_cast<long>(pid);
+    subagent_meta_write(dir, meta);
+}
+// Запуск или продолжение ребёнка. Возвращает id либо пустую строку, err — причина.
+static std::string subagent_spawn(const std::string& agent,
+                                  const std::string& description,
+                                  const std::string& prompt,
+                                  const std::string& model,
+                                  const std::string& session_id,
+                                  const std::string& parent_id,
+                                  const std::string& parent_depth_id,
+                                  std::string& err) {
+    if (!g_subagent_enabled) { err = "субагенты выключены (/subagent on)"; return ""; }
+    const int depth = subagent_depth_of(parent_depth_id) + 1;
+    if (depth > SUBAGENT_MAX_DEPTH) {
+        err = "предел глубины субагентов (" + std::to_string(SUBAGENT_MAX_DEPTH) + ")";
+        return "";
+    }
+    int running = 0;
+    subagent_count_running(running);
+    if (running >= SUBAGENT_MAX_RUNNING) {
+        err = "уже работают " + std::to_string(running) + " субагентов";
+        return "";
+    }
+    std::string self; char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf)-1);
+    if (n <= 0) { err = "не удалось определить путь к бинарнику"; return ""; }
+    buf[n] = '\0'; self = buf;
+
+    if (!session_id.empty()) {
+        std::string dir = SUBAGENTS_ROOT + "/" + session_id;
+        json meta;
+        if (!subagent_meta_read(dir, meta)) { err = "сессия субагента не найдена: " + session_id; return ""; }
+        std::string owner = meta.value("parent_id", std::string());
+        if (owner != parent_id && owner != parent_depth_id) {
+            err = "сессия " + session_id + " не является потомком текущей";
+            return "";
+        }
+        if (meta.value("status", std::string()) == "running" && subagent_pid_alive(meta.value("pid", 0L))) {
+            err = "субагент ещё работает: " + session_id;
+            return "";
+        }
+        meta["prompt"] = prompt;
+        meta["status"] = "running";
+        meta["error"] = "";
+        meta["delivered"] = false;
+        meta["updated_at"] = subagent_now_iso();
+        if (!model.empty()) meta["model"] = model;
+        if (!subagent_meta_write(dir, meta)) { err = "не удалось записать meta.json"; return ""; }
+        subagent_fork_child(self, dir, meta);
+        subagent_log(dir, "продолжение: pid " + std::to_string(meta.value("pid", 0L)));
+        return session_id;
+    }
+
+    std::string id = std::to_string(time(nullptr)) + "_" + std::to_string(getpid()) +
+                     "_" + std::to_string(rand() % 100000);
+    std::string dir = SUBAGENTS_ROOT + "/" + id;
+    ensure_dir(dir);
+    chmod(dir.c_str(), 0700);
+    json meta;
+    meta["id"] = id;
+    meta["parent_id"] = parent_id;
+    meta["parent_depth_id"] = parent_depth_id;
+    meta["depth"] = depth;
+    meta["agent"] = agent;
+    meta["description"] = description;
+    meta["prompt"] = prompt;
+    meta["model"] = model.empty() ? G.model : model;
+    meta["status"] = "running";
+    meta["pid"] = 0;
+    meta["delivered"] = false;
+    meta["created_at"] = subagent_now_iso();
+    meta["updated_at"] = meta["created_at"];
+    if (!subagent_meta_write(dir, meta)) { err = "не удалось записать meta.json"; return ""; }
+    subagent_fork_child(self, dir, meta);
+    subagent_log(dir, "старт: agent=" + agent + " model=" + meta.value("model", std::string()) +
+                      " depth=" + std::to_string(depth) + " pid=" + std::to_string(meta.value("pid", 0L)));
+    return id;
+}
+
+
+// Блоки в ответе модели: открывающая строка из трёх обратных кавычек и слова subagent,
+// затем JSON (на той же строке или следующей), закрывающая тройка. Запускает детей
+// и возвращает текст результата для отправки модели.
+static std::string subagent_handle_blocks(const std::string& answer) {
+    std::string out;
+    const std::string FENCE(3, static_cast<char>(96));
+    const std::string open_tag = FENCE + "subagent";
+    { std::ofstream dbg("/home/sw/tmp/subagent_debug.log", std::ios::app);
+      if (dbg) dbg << "[" << time(nullptr) << "] call size=" << answer.size()
+                   << " tag=" << (answer.find(open_tag) != std::string::npos)
+                   << " fire=" << G.fire << "\n"; }
+    size_t pos = 0;
+    while (true) {
+        size_t ts = answer.find(open_tag, pos);
+        if (ts == std::string::npos) break;
+        size_t line_start = ts + open_tag.size();
+        size_t nl = answer.find('\n', line_start);
+        if (nl == std::string::npos) break;
+        std::string same_line = answer.substr(line_start, nl - line_start);
+        while (!same_line.empty() && (same_line.front() == ' ' || same_line.front() == '\t'))
+            same_line.erase(0, 1);
+        std::string payload;
+        size_t after_json = nl + 1;
+        if (!same_line.empty()) {
+            payload = same_line;
+        } else {
+            size_t ce = answer.find(FENCE, nl + 1);
+            if (ce == std::string::npos) break;
+            payload = answer.substr(nl + 1, ce - nl - 1);
+            after_json = ce + 3;
+        }
+        pos = after_json;
+        json req;
+        try { req = json::parse(payload); }
+        catch (...) {
+            out += "\n[блок subagent: JSON не разобрался, запуск пропущен]";
+            continue;
+        }
+        std::string err;
+        std::string id = subagent_spawn(req.value("agent", std::string("general")),
+                                        req.value("description", std::string("")),
+                                        req.value("prompt", std::string("")),
+                                        req.value("model", std::string("")),
+                                        req.value("session_id", std::string("")),
+                                        g_subagent_self_id, g_subagent_self_depth_id, err);
+        if (id.empty()) out += "\n[блок subagent: отказ — " + err + "]";
+        else out += "\n[субагент " + id + " запущен в фоне. Не жди и не опрашивай; отчёт придёт следующим сообщением.]";
+    }
+    return out;
+}
+
+// Тело ребёнка: свой G, свой каталог, без UI.
+static int subagent_headless(const std::string& dir) {
+    json meta;
+    if (!subagent_meta_read(dir, meta)) { std::cerr << "[subagent] нет meta.json в " << dir << "\n"; return 1; }
+    if (meta.value("status", std::string()) == "cancelled") return 0;
+    const std::string prompt = meta.value("prompt", std::string());
+    const std::string model = meta.value("model", std::string());
+    if (!model.empty()) G.model = model;
+    const std::string FENCE(3, '`');
+    G.messages.clear();
+    G.messages.push_back({{"role", "system"}, {"content", G.sys_prompt}});
+
+    G.messages.push_back({{"role", "user"}, {"content", std::string(SUBAGENT_PREFIX) + prompt}});
+    INFLIGHT_FILE = dir + "/inflight.json";
+    subagent_log(dir, "headless старт, модель " + G.model);
+    setenv("SW_SUBAGENT_PARENT", g_subagent_self_id.c_str(), 1);
+    std::string last_answer;
+    int steps = 0;
+    const int MAX_SUB_STEPS = 24;
+    while (steps++ < MAX_SUB_STEPS) {
+        if (access((dir + "/cancel").c_str(), F_OK) == 0) {
+            meta["status"] = "cancelled"; meta["updated_at"] = subagent_now_iso();
+            subagent_meta_write(dir, meta);
+            subagent_log(dir, "отменён флагом cancel");
+            return 0;
+        }
+        bool aborted = false;
+        std::string answer = do_api_request(aborted);
+        if (aborted || answer.empty()) {
+            meta["status"] = aborted ? "cancelled" : "error";
+            if (!aborted) meta["error"] = "пустой ответ API";
+            meta["updated_at"] = subagent_now_iso();
+            subagent_meta_write(dir, meta);
+            subagent_log(dir, aborted ? "прерван сигналом" : "пустой ответ API");
+            return aborted ? 0 : 1;
+        }
+        last_answer = answer;
+        G.messages.push_back({{"role", "assistant"}, {"content", answer}});
+        subagent_log(dir, "шаг " + std::to_string(steps) + ": ответ " + std::to_string(answer.size()) + "B");
+        std::string combined = subagent_handle_blocks(answer);
+        size_t pos = 0;
+        int nb = 0;
+        while (true) {
+            std::string open_tag = FENCE + "bash";
+            size_t ts = answer.find(open_tag, pos);
+            if (ts == std::string::npos) break;
+            size_t cs = answer.find('\n', ts);
+            if (cs == std::string::npos) break;
+            cs++;
+            size_t ce = answer.find(FENCE, cs);
+            if (ce == std::string::npos) break;
+            std::string code = answer.substr(cs, ce - cs);
+            pos = ce + 3;
+            nb++;
+            std::string res;
+            if (fire_needs_confirm(code)) {
+                res = "[отклонено субагентом: команда требует подтверждения]";
+            } else {
+                ExecResult er = exec_with_timeout_ex(code, CMD_TIMEOUT);
+                res = format_exec_result(er, CMD_TIMEOUT);
+                if (res.size() > MAX_CMD_OUTPUT)
+                    res = res.substr(0, MAX_CMD_OUTPUT) + "\n...[вывод обрезан]";
+            }
+            subagent_log(dir, "bash " + std::to_string(nb) + ": " + std::to_string(res.size()) + "B");
+            if (!combined.empty()) combined += "\n---\n";
+            combined += (nb > 1 ? "[Блок " + std::to_string(nb) + "]:\n" : "") + res;
+        }
+        if (nb == 0 && combined.empty()) break;
+        if (combined.empty()) break;
+        G.messages.push_back({{"role", "user"},
+                              {"content", "[Результат выполнения команды]:\n" + clamp_message_content(combined)}});
+    }
+    // Дождаться фоновых детей (до 90 c), иначе их отчёты потеряются.
+    for (int wait = 0; wait < 90; ++wait) {
+        int running_children = 0;
+        DIR* wd = opendir(SUBAGENTS_ROOT.c_str());
+        if (wd) {
+            struct dirent* we;
+            while ((we = readdir(wd))) {
+                if (we->d_name[0] == '.') continue;
+                json wm;
+                if (!subagent_meta_read(SUBAGENTS_ROOT + "/" + we->d_name, wm)) continue;
+                if (wm.value("parent_id", std::string()) != g_subagent_self_id) continue;
+                if (wm.value("status", std::string()) == "running" &&
+                    subagent_pid_alive(wm.value("pid", 0L))) running_children++;
+            }
+            closedir(wd);
+        }
+        if (running_children == 0) break;
+        sleep(1);
+    }
+    {
+        std::string child_reports = subagent_collect_reports(g_subagent_self_id);
+        if (!child_reports.empty())
+            last_answer += "\n\n[Отчёты моих субагентов]:" + child_reports;
+    }
+    bool truncated = (steps > MAX_SUB_STEPS);
+    if (truncated)
+        last_answer += "\n\n[ВНИМАНИЕ: достигнут лимит шагов " + std::to_string(MAX_SUB_STEPS)
+                     + ", задача могла остаться невыполненной]";
+    atomic_write_file(dir + "/result.txt", last_answer);
+    meta["status"] = truncated ? "truncated" : "completed";
+    meta["updated_at"] = subagent_now_iso();
+    meta["steps"] = steps;
+    subagent_meta_write(dir, meta);
+    subagent_log(dir, "завершён, шагов " + std::to_string(steps));
+    return 0;
+}
+
+// Отчёты завершённых детей для родителя; после сбора помечаются delivered.
+static std::string subagent_collect_reports(const std::string& parent_id) {
+    std::string out;
+    DIR* d = opendir(SUBAGENTS_ROOT.c_str());
+    if (!d) return out;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        std::string dir = SUBAGENTS_ROOT + "/" + e->d_name;
+        json meta;
+        if (!subagent_meta_read(dir, meta)) continue;
+        if (meta.value("parent_id", std::string()) != parent_id) continue;
+        if (meta.value("delivered", false)) continue;
+        std::string status = meta.value("status", std::string());
+        if (status == "running" && !subagent_pid_alive(meta.value("pid", 0L))) {
+            status = "error";
+            meta["status"] = "error";
+            meta["error"] = "процесс субагента пропал";
+            subagent_meta_write(dir, meta);
+        }
+        if (status == "running") continue;
+        std::string body;
+        if (status == "completed" || status == "truncated") {
+            std::ifstream rf(dir + "/result.txt");
+            if (rf.is_open())
+                body.assign((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+            if (body.empty()) body = "Subagent completed without a text response.";
+        } else if (status == "error") {
+            body = "Subagent failed: " + meta.value("error", std::string("неизвестная ошибка"));
+        } else {
+            body = "Subagent cancelled";
+        }
+        out += "\n\n[Отчёт субагента " + std::string(e->d_name) + " (" + meta.value("description", std::string()) +
+               "), состояние: " + status + "]\n" + body;
+        meta["delivered"] = true;
+        subagent_meta_write(dir, meta);
+    }
+    closedir(d);
+    return out;
+}
+
 int main(int argc, char *argv[]) {
 
     std::setlocale(LC_ALL, "");
@@ -5415,6 +6136,7 @@ int main(int argc, char *argv[]) {
     }
 
     G.sys_prompt = load_system_prompt();
+    if (g_subagent_enabled) G.sys_prompt += subagent_prompt_suffix();
     if (G.sys_prompt.empty()) {
         G.sys_prompt =
             "Работаешь с системой через bash-блоки (не tool-call), ведёшь память в файлах. Работай бережно.\n"
@@ -5483,8 +6205,58 @@ int main(int argc, char *argv[]) {
         }
     }
     G.messages.push_back({{"role", "system"}, {"content", G.sys_prompt}});
+    {
+        bool is_child_mode = false;
+        for (int i = 1; i < argc; i++)
+            if (std::string(argv[i]) == "--subagent" || std::string(argv[i]) == "--subagent-spawn")
+                is_child_mode = true;
+        if (!is_child_mode) {
+            g_subagent_self_id = "root:" + G.session_name;
+            g_subagent_self_depth_id = g_subagent_self_id;
+            setenv("SW_SUBAGENT_PARENT", g_subagent_self_id.c_str(), 1);
+        }
+    }
 
     curl_global_init(CURL_GLOBAL_ALL);
+
+    // ── Режим субагента: sw_chat --subagent <каталог> ──
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--subagent") {
+            std::string dir = (i + 1 < argc) ? argv[i + 1] : "";
+            if (dir.empty()) { std::cerr << "[subagent] нужен каталог\n"; curl_global_cleanup(); return 1; }
+            g_subagent_headless = true;
+            g_subagent_self_id = dir.substr(dir.find_last_of('/') + 1);
+            g_subagent_self_depth_id = g_subagent_self_id;
+            int rc = subagent_headless(dir);
+            curl_global_cleanup();
+            return rc;
+        }
+    }
+    // ── Запуск субагента из команды: sw_chat --subagent-spawn <json> [--parent <id>] ──
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--subagent-spawn") {
+            if (i + 1 >= argc) { std::cerr << "[subagent] нужен JSON\n"; curl_global_cleanup(); return 1; }
+            std::string parent = getenv("SW_SUBAGENT_PARENT") ? getenv("SW_SUBAGENT_PARENT") : "";
+            for (int k = 1; k < argc; k++)
+                if (std::string(argv[k]) == "--parent" && k + 1 < argc) parent = argv[k + 1];
+            if (parent.empty()) parent = "root:" + G.session_name;
+            json req;
+            try { req = json::parse(argv[i + 1]); }
+            catch (...) { std::cerr << "[subagent] JSON не разобрался\n"; curl_global_cleanup(); return 1; }
+            std::string err;
+            std::string id = subagent_spawn(req.value("agent", std::string("general")),
+                                            req.value("description", std::string("")),
+                                            req.value("prompt", std::string("")),
+                                            req.value("model", std::string("")),
+                                            req.value("session_id", std::string("")),
+                                            parent, parent, err);
+            if (id.empty()) { std::cerr << "[subagent] отказ: " << err << "\n"; curl_global_cleanup(); return 1; }
+            std::cout << "[subagent] запущен: " << id
+                      << "\nНе жди и не опрашивай: отчёт придёт следующим сообщением.\n";
+            curl_global_cleanup();
+            return 0;
+        }
+    }
 
     // ── Проверка --restore-session после обновления ──
     bool restore_session = false;
@@ -5607,7 +6379,25 @@ int main(int argc, char *argv[]) {
         if (g_exit_requested) do_exit();
 
         userAnswer = expand_aliases(userAnswer);
-        if (userAnswer.empty()) continue;
+        if (userAnswer.empty()) {
+            if (g_sub_wake_ready) {
+                g_sub_wake_ready = false;
+                size_t mb = G.messages.size();
+                bool aborted = false;
+                std::string content;
+                try { content = do_api_request(aborted); }
+                catch (const std::exception& e) {
+                    std::cerr << C_RED << "[Ошибка API: " << e.what() << "]" << C_RESET << std::endl;
+                    content = "";
+                } catch (...) {
+                    std::cerr << C_RED << "[Неизвестная ошибка API]" << C_RESET << std::endl;
+                    content = "";
+                }
+                if (g_exit_requested) do_exit();
+                process_response(content, aborted, mb);
+            }
+            continue;
+        }
 
         // Подстановка [SC]: self-check свёрнут в маркер, разворачиваем в полный текст.
         if (userAnswer == "[SC]") {
@@ -5625,6 +6415,61 @@ int main(int argc, char *argv[]) {
         if (match_command(userAnswer, "/help")) {
             std::string ha = command_arg(userAnswer, "/help");
             print_help(ha == "all" || ha == "full" || ha == "a");
+            continue;
+        }
+        if (match_command(userAnswer, "/subagent")) {
+            std::string arg = command_arg(userAnswer, "/subagent");
+            if (arg == "off") { g_subagent_enabled = false; std::cout << C_YELLOW << "[Субагенты выключены; включить: /subagent on]" << C_RESET << std::endl; continue; }
+            if (arg == "on")  { g_subagent_enabled = true;  std::cout << C_YELLOW << "[Субагенты включены]" << C_RESET << std::endl; continue; }
+            if (arg.rfind("spawn ", 0) == 0) {
+                std::string err;
+                std::string id = subagent_spawn("general", "ручной запуск", arg.substr(6), "",
+                                                "", g_subagent_self_id, g_subagent_self_depth_id, err);
+                if (id.empty()) std::cout << C_RED << "[отказ: " << err << "]" << C_RESET << std::endl;
+                else std::cout << C_GREEN << "[субагент " << id << " запущен]" << C_RESET << std::endl;
+                continue;
+            }
+            if (arg.rfind("kill ", 0) == 0) {
+                std::string id = arg.substr(5);
+                std::string dir = SUBAGENTS_ROOT + "/" + id;
+                json meta;
+                if (!subagent_meta_read(dir, meta)) { std::cout << C_RED << "[нет такого: " << id << "]" << C_RESET << std::endl; continue; }
+                atomic_write_file(dir + "/cancel", "1");
+                long pid = meta.value("pid", 0L);
+                if (subagent_pid_alive(pid)) kill(static_cast<pid_t>(pid), SIGTERM);
+                meta["status"] = "cancelled"; meta["updated_at"] = subagent_now_iso();
+                subagent_meta_write(dir, meta);
+                std::cout << C_YELLOW << "[субагент " << id << " отменён]" << C_RESET << std::endl;
+                continue;
+            }
+            if (arg.rfind("result ", 0) == 0) {
+                std::string id = arg.substr(7);
+                std::string dir = SUBAGENTS_ROOT + "/" + id;
+                std::ifstream rf(dir + "/result.txt");
+                if (!rf.is_open()) { std::cout << C_RED << "[нет результата: " << id << "]" << C_RESET << std::endl; continue; }
+                std::string body((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+                std::cout << body << std::endl;
+                continue;
+            }
+            // list (по умолчанию)
+            DIR* sd = opendir(SUBAGENTS_ROOT.c_str());
+            int cnt = 0;
+            if (sd) {
+                struct dirent* de;
+                while ((de = readdir(sd))) {
+                    if (de->d_name[0] == '.') continue;
+                    json meta;
+                    if (!subagent_meta_read(SUBAGENTS_ROOT + "/" + de->d_name, meta)) continue;
+                    std::string st = meta.value("status", std::string("?"));
+                    if (st == "running" && !subagent_pid_alive(meta.value("pid", 0L))) st = "error";
+                    std::cout << "  " << de->d_name << "  " << st
+                              << "  d=" << meta.value("depth", 0) << "  "
+                              << meta.value("description", std::string()) << std::endl;
+                    cnt++;
+                }
+                closedir(sd);
+            }
+            if (cnt == 0) std::cout << C_GRAY << "[субагентов нет]" << C_RESET << std::endl;
             continue;
         }
         if (userAnswer == "/save") {
