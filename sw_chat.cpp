@@ -38,7 +38,7 @@
 
 using json = nlohmann::json;
 // ─────────────────────────── Версия ───────────────────────────
-#define APP_VERSION "1.4.94"
+#define APP_VERSION "1.4.95"
 
 
 // Emoji_Presentation: всегда отображается как emoji (ширина 2)
@@ -1469,6 +1469,14 @@ static bool have_termux_api(const std::string& cmd) {
     const char* pfx = getenv("PREFIX");
     std::string base = pfx ? std::string(pfx) : std::string("/usr");
     return access((base + "/bin/" + cmd).c_str(), X_OK) == 0;
+}
+
+// Termux-окружение (PREFIX=/data/data/com.termux/files/usr, TERMUX_VERSION).
+static bool is_termux_env() {
+    const char* pfx = getenv("PREFIX");
+    if (pfx && std::string(pfx).find("termux") != std::string::npos) return true;
+    const char* tv = getenv("TERMUX_VERSION");
+    return tv && *tv;
 }
 
 // Речь → текст (termux-speech-to-text отдаёт JSON {"text":"..."}).
@@ -5595,6 +5603,28 @@ static long long sub_wake_now_ms() {
 }
 
 // Вызывается readline, пока ждём ввод. Буфер пользователя НЕ трогает.
+// Готов ли отчёт субагента к выдаче (без побочных эффектов; для Termux-ветки).
+static bool subagent_has_ready_report() {
+    if (g_subagent_self_id.empty()) return false;
+    DIR* d = opendir(SUBAGENTS_ROOT.c_str());
+    if (!d) return false;
+    bool ready = false;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        json meta;
+        if (!subagent_meta_read(SUBAGENTS_ROOT + "/" + e->d_name, meta)) continue;
+        if (meta.value("parent_id", std::string()) != g_subagent_self_id) continue;
+        if (meta.value("delivered", false)) continue;
+        std::string st = meta.value("status", std::string());
+        if (st == "running" && subagent_pid_alive(meta.value("pid", 0L))) continue;
+        ready = true;
+        break;
+    }
+    closedir(d);
+    return ready;
+}
+
 static int subagent_reports_hook() {
     if (g_subagent_self_id.empty() || g_sub_wake_ready) return 0;
     bool typing = (rl_line_buffer && rl_line_buffer[0] != '\0');
@@ -5682,8 +5712,19 @@ static bool get_user_input(std::string &out) {
         }
 
         std::cout.flush(); fflush(stdout); // Сброс буферов перед readline
+        // FIX(19.12, Termux): readline 8.3.6 в Termux с rl_event_hook портит ввод
+        // кириллицы (символ + \x08). Там хук не ставим; готовые отчёты проверяем
+        // до readline (по пустому Enter или следующему заходу в prompt).
+        if (first_line && is_termux_env() && subagent_has_ready_report()) {
+            g_sub_wake_ready = true;
+            std::fputs("\n[субагент завершил работу — беру отчёт в работу]\n", stdout);
+            std::fflush(stdout);
+            out.clear();
+            return true;
+        }
         rl_startup_hook = voice_prefill_hook;
-        rl_event_hook = subagent_reports_hook;
+        if (is_termux_env()) rl_event_hook = nullptr;
+        else                 rl_event_hook = subagent_reports_hook;
         char *line = readline(prompt.c_str());
         rl_event_hook = nullptr;
         std::cout << C_RESET;  // сброс цвета ввода пользователя
