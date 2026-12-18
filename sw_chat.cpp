@@ -38,7 +38,7 @@
 
 using json = nlohmann::json;
 // ─────────────────────────── Версия ───────────────────────────
-#define APP_VERSION "1.4.93"
+#define APP_VERSION "1.4.94"
 
 
 // Emoji_Presentation: всегда отображается как emoji (ширина 2)
@@ -205,7 +205,7 @@ static std::string get_home_dir() {
 #define MODELS_PAGE_SIZE    25
 #define MODELS_MAX_CACHE    2000
 #define RL_HIST_MAX_CHARS   2000
-#define MAX_BASH_CHAIN      7
+#define MAX_BASH_CHAIN      24
 
 // ─────────────── Субагенты ───────────────
 // Фича включена по умолчанию. Выключить: /subagent off или SUBAGENT_ALLOW=0 в конфиге.
@@ -216,14 +216,17 @@ static bool g_subagent_enabled = true;
 static std::string SUBAGENTS_ROOT;
 static const char* SUBAGENT_PREFIX = "You are a subagent spawned by another session. ";
 
-static std::string subagent_prompt_suffix() {
+static std::string subagent_prompt_suffix(int max_depth = SUBAGENT_MAX_DEPTH, int max_running = SUBAGENT_MAX_RUNNING, int max_steps = 24) {
+    std::string f(3, static_cast<char>(96));
     return std::string("\n\n## СУБАГЕНТЫ (фоновые агенты)\n")
         + "Запуск фонового агента — отдельным блоком:\n"
-        + "```subagent\n"
+        + f + "subagent\n"
         + "{\"agent\":\"general\",\"description\":\"3-5 слов\",\"prompt\":\"вся задача и весь нужный контекст\"}\n"
-        + "```\n"
+        + f + "\n"
         + "Он работает в своём контексте; ответ придёт отдельным сообщением. Не жди, не опрашивай и не дублируй его работу: займись непересекающимся или коротко скажи, что запустил, и закончи ход. "
-        + "Продолжение — тот же блок с \"session_id\". Глубина вложенности — до 2 (субагент и суб-субагент).\n";
+        + "Продолжение — тот же блок с \"session_id\". Глубина вложенности — до " + std::to_string(max_depth)
+        + ", одновременно — до " + std::to_string(max_running)
+        + " субагентов, шагов на задачу — до " + std::to_string(max_steps) + ".\n";
 }
 static std::string g_subagent_self_id;        // "root:<session>" у корня, id у ребёнка
 static std::string g_subagent_self_depth_id;  // то же значение для проверки глубины
@@ -316,6 +319,11 @@ struct ChatSession {
     bool              view_sc                  = false; // /view_sc on: полный текст self-check; off: только [SC]
     bool              think                    = false; // /think on: показывать блоки think; off: скрывать
     bool              debug_raw                = false; // /debug on: писать сырой JSON ответа API
+    int               sub_max_depth            = SUBAGENT_MAX_DEPTH; // лимиты субагентов (18.12)
+    int               sub_max_running          = SUBAGENT_MAX_RUNNING;
+    int               sub_max_steps            = 24;
+    int               sub_keep_days            = 7;   // чистить завершённые старше N дней
+    int               max_bash_chain           = 24;  // предел шагов bash-цепочки (18.12: было 7)
     std::string       reasoning_effort         = ""; // пусто=auto; low|medium|high|xhigh|max
     std::unordered_map<std::string, std::string> aliases;
 };
@@ -1172,6 +1180,10 @@ bool load_history() {
         if (G.messages.empty() || G.messages[0].value("role", "") != "system") {
             G.messages.insert(G.messages.begin(),
                 {{"role", "system"}, {"content", G.sys_prompt}});
+        } else {
+            // FIX(18.12): в файле сессии мог остаться старый system-промпт
+            // (без суффикса субагентов) — всегда берём актуальный G.sys_prompt.
+            G.messages[0]["content"] = G.sys_prompt;
         }
         std::cout << C_YELLOW << "[История загружена: " << G.messages.size()
                   << " сообщений]" << C_RESET << std::endl;
@@ -2192,6 +2204,11 @@ static void save_config() {
         j["api_base"]=G.api_base;
         j["aliases"]=G.aliases;
         j["session_name"]=G.session_name;
+        j["subagent_max_depth"]=G.sub_max_depth;
+        j["subagent_max_running"]=G.sub_max_running;
+        j["subagent_max_steps"]=G.sub_max_steps;
+        j["subagent_keep_days"]=G.sub_keep_days;
+        j["bash_chain_max"]=G.max_bash_chain;
         atomic_write_file(CONFIG_FILE, j.dump(2));
     } catch (const std::exception& e) {
         std::cerr << C_YELLOW << "[config: не удалось сохранить: " << e.what()
@@ -2239,6 +2256,26 @@ static void load_config() {
         if(j.count("aliases")) G.aliases=j["aliases"].get<std::unordered_map<std::string,std::string>>();
         if(j.count("session_name") && j["session_name"].is_string())
             G.session_name = j["session_name"].get<std::string>();
+        if(j.count("subagent_max_depth") && j["subagent_max_depth"].is_number_integer()) {
+            G.sub_max_depth = j["subagent_max_depth"].get<int>();
+            if (G.sub_max_depth < 0) G.sub_max_depth = 0;
+            if (G.sub_max_depth > 3) G.sub_max_depth = 3;
+        }
+        if(j.count("subagent_max_running") && j["subagent_max_running"].is_number_integer()) {
+            G.sub_max_running = j["subagent_max_running"].get<int>();
+            if (G.sub_max_running < 1) G.sub_max_running = 1;
+            if (G.sub_max_running > 10) G.sub_max_running = 10;
+        }
+        if(j.count("subagent_max_steps") && j["subagent_max_steps"].is_number_integer()) {
+            G.sub_max_steps = j["subagent_max_steps"].get<int>();
+            if (G.sub_max_steps < 1) G.sub_max_steps = 1;
+            if (G.sub_max_steps > 100) G.sub_max_steps = 100;
+        }
+        if(j.count("subagent_keep_days") && j["subagent_keep_days"].is_number_integer()) {
+            G.sub_keep_days = j["subagent_keep_days"].get<int>();
+            if (G.sub_keep_days < 0) G.sub_keep_days = 0;
+            if (G.sub_keep_days > 365) G.sub_keep_days = 365;
+        }
     } catch (const std::exception& e) {
         // Тихая потеря конфига — раньше пользователь не узнавал о поломке.
         std::cerr << C_YELLOW << "[config: не удалось прочитать " << CONFIG_FILE
@@ -3701,7 +3738,7 @@ std::string do_api_request(bool &aborted) {
 static void log_think(const std::string& text) {
     if (text.empty()) return;
     const char* h = getenv("HOME");
-    std::string path = std::string(h ? h : "/home/sw") + "/tmp/think_log.md";
+    std::string path = std::string(h ? h : "/tmp") + "/tmp/think_log.md";
     try {
         std::ofstream f(path, std::ios::app);
         if (!f.is_open()) return;
@@ -3736,6 +3773,93 @@ static void strip_think(std::string& text, bool show) {
         if (pos < text.size() && text[pos] == '\n') ++pos;
     }
     text = out;
+}
+
+// Проверка потери вывода (18.12, просьба Дениса): после печати ответа ищем
+// его текст в панели tmux; если не нашли — печатаем повторно и пишем лог.
+static std::string vis_norm(const std::string& s) {
+    std::string o; o.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+                o.push_back(static_cast<char>(std::tolower(c)));
+            ++i;
+        } else if (c == 0xD0 || c == 0xD1) {
+            if (i + 1 < s.size() && (static_cast<unsigned char>(s[i+1]) & 0xC0) == 0x80) {
+                o.push_back(s[i]); o.push_back(s[i+1]);
+                i += 2;
+            } else ++i;
+        } else {
+            size_t len = 1;
+            if ((c & 0xE0) == 0xC0) len = 2;
+            else if ((c & 0xF0) == 0xE0) len = 3;
+            else if ((c & 0xF8) == 0xF0) len = 4;
+            i += len;
+        }
+    }
+    return o;
+}
+
+static std::string vis_strip_code(const std::string& s) {
+    const std::string fence(3, static_cast<char>(96));
+    std::string out;
+    bool in_code = false;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t nl = s.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? s.substr(pos) : s.substr(pos, nl - pos);
+        bool is_fence = (line.size() >= 3 && line.compare(0, 3, fence) == 0);
+        if (is_fence) in_code = !in_code;
+        else if (!in_code) { out += line; out += '\n'; }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return out;
+}
+
+static std::string tmux_capture_tail(int lines) {
+    const char* pane = getenv("TMUX_PANE");
+    if (!pane || !*pane) return "";
+    std::string cmd = std::string("tmux capture-pane -p -t ") + shell_escape(pane)
+        + " -S -" + std::to_string(lines) + " 2>/dev/null";
+    FILE* f = popen(cmd.c_str(), "r");
+    if (!f) return "";
+    std::string out; char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    pclose(f);
+    return out;
+}
+
+static void verify_output_visible(const std::string& content) {
+    if (!getenv("TMUX_PANE")) return;
+    std::string visible = vis_strip_code(content);
+    std::string n = vis_norm(visible);
+    if (n.size() < 24) return;
+    size_t tail = n.size() > 28 ? 28 : n.size();
+    std::string probe = n.substr(n.size() - tail);
+    size_t off = 0;
+    while (off + 1 < probe.size() && (static_cast<unsigned char>(probe[off]) & 0xC0) == 0x80) ++off;
+    probe = probe.substr(off);
+    if (probe.size() < 12) return;
+    std::string pane = tmux_capture_tail(400);
+    std::string pn = vis_norm(pane);
+    if (pn.find(probe) != std::string::npos) return;
+    const char* h = getenv("HOME");
+    std::string logp = std::string(h ? h : "/tmp") + "/tmp/output_loss.log";
+    { std::ofstream lf(logp, std::ios::app);
+      if (lf) { time_t tt = time(nullptr); char tb[32];
+                strftime(tb, sizeof tb, "%F %T", localtime(&tt));
+                lf << tb << " текст ответа не найден в панели, " << content.size() << " B\n"; } }
+    std::cout << "\n" << C_YELLOW
+              << "[проверка вывода: текст ответа не найден в панели — печатаю повторно]"
+              << C_RESET << "\n";
+    std::cout.flush();
+    while (!visible.empty() && (visible.back() == '\n' || visible.back() == '\r' || visible.back() == ' '))
+        visible.pop_back();
+    if (!visible.empty()) print_assistant_text(visible, false);
+    std::cout.flush();
 }
 
 void process_response(const std::string &content_in, bool aborted, size_t msgs_before = 0) {
@@ -3931,11 +4055,12 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
 
     // Цикл: если были bash-результаты, отправляем модели
     bool chain_error = false, chain_aborted_flag = false;
-    for (int chain = 0; chain < MAX_BASH_CHAIN && !cmd_result.empty(); ++chain) {
+    const int max_chain = (G.max_bash_chain > 0 ? G.max_bash_chain : 24);
+    for (int chain = 0; chain < max_chain && !cmd_result.empty(); ++chain) {
         // D8: chain progress
         if (!is_compact() && !G.fire) {
             std::cout << C_CYAN << C_BOLD << "[bash chain " << (chain + 1)
-                      << "/" << MAX_BASH_CHAIN << "]" << C_RESET << std::endl;
+                      << "/" << max_chain << "]" << C_RESET << std::endl;
         }
         // Отправляем результат bash модели
         std::string user_msg = "[Результат выполнения команды]:\n" + cmd_result;
@@ -3976,6 +4101,16 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
         std::string next_leftover;
         cmd_result = render_and_execute(next, next_leftover);
         G.messages.push_back({{"role", "assistant"}, {"content", next}});
+        // FIX(18.12): блоки subagent в продолжении цепочки (ответ после
+        // результата bash) тоже запускают детей. Раньше handle_blocks
+        // вызывался только для первого ответа хода.
+        {
+            std::string subres = subagent_handle_blocks(next);
+            if (!subres.empty()) {
+                if (!cmd_result.empty()) cmd_result += "\n---\n";
+                cmd_result += subres;
+            }
+        }
         // FIX(BUG3): накапливаем хвост каждого ответа, не перетираем.
         if (!next_leftover.empty()) leftovers.push_back(next_leftover);
     }
@@ -3993,14 +4128,27 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
         }
     }
 
-    // Явный маркер, если цепочка не смогла продолжиться.
+    // Явный маркер, если цепочка не смогла продолжиться (18.12: видим даже в compact).
     if (!cmd_result.empty() && !chain_aborted_flag) {
-        if (chain_error)
-            note_yellow("[bash chain прерван ошибкой API — остаток не отправлен]");
-        else
-            note_yellow("[bash chain: достигнут лимит " + std::to_string(MAX_BASH_CHAIN)
-                        + " шагов, оставшийся вывод не отправлен]");
+        if (chain_error) {
+            std::cout << C_YELLOW << "[bash chain прерван ошибкой API — остаток не отправлен]"
+                      << C_RESET << std::endl;
+        } else {
+            G.messages.push_back({{"role", "user"},
+                {"content", clamp_message_content(std::string("[Результат выполнения команды]:\n") + cmd_result)}});
+            std::cout << C_YELLOW << "[bash chain: достигнут лимит " << max_chain
+                      << " шагов; последний результат сохранён в контексте — напиши «дальше»]"
+                      << C_RESET << std::endl;
+            const char* _h = getenv("HOME");
+            std::ofstream lf(std::string(_h ? _h : "/tmp") + "/tmp/chain_limit.log", std::ios::app);
+            if (lf) { time_t tt = time(nullptr); char tb[32];
+                strftime(tb, sizeof tb, "%F %T", localtime(&tt));
+                lf << tb << " лимит " << max_chain << ", результат " << cmd_result.size() << " B\n"; }
+        }
     }
+
+    // Проверка, что напечатанный текст реально на экране (просьба Дениса 18.12)
+    verify_output_visible(content);
 
     // Автосохранение: пишем всегда, уведомляем раз в 24 сообщения
     if (G.history_enabled && G.messages.size() > 2) save_history(G.messages.size() % HISTORY_NOTIFY_EVERY != 0);
@@ -5819,6 +5967,37 @@ static void subagent_fork_child(const std::string& self, const std::string& dir,
     meta["pid"] = static_cast<long>(pid);
     subagent_meta_write(dir, meta);
 }
+// Чистка старых каталогов субагентов (18.12): завершённые старше sub_keep_days.
+static void subagent_prune_old() {
+    if (G.sub_keep_days <= 0) return;
+    DIR* d = opendir(SUBAGENTS_ROOT.c_str());
+    if (!d) return;
+    time_t now = time(nullptr);
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        std::string dir = SUBAGENTS_ROOT + "/" + e->d_name;
+        json m;
+        if (!subagent_meta_read(dir, m)) continue;
+        if (m.value("status", std::string()) == "running" && subagent_pid_alive(m.value("pid", 0L))) continue;
+        struct stat sb;
+        if (stat((dir + "/meta.json").c_str(), &sb) != 0) continue;
+        if (now - sb.st_mtime < static_cast<time_t>(G.sub_keep_days) * 86400) continue;
+        DIR* sd = opendir(dir.c_str());
+        if (sd) {
+            struct dirent* se;
+            while ((se = readdir(sd))) {
+                if (se->d_name[0] == '.') continue;
+                std::string fp = dir + "/" + se->d_name;
+                unlink(fp.c_str());
+            }
+            closedir(sd);
+        }
+        rmdir(dir.c_str());
+    }
+    closedir(d);
+}
+
 // Запуск или продолжение ребёнка. Возвращает id либо пустую строку, err — причина.
 static std::string subagent_spawn(const std::string& agent,
                                   const std::string& description,
@@ -5829,14 +6008,15 @@ static std::string subagent_spawn(const std::string& agent,
                                   const std::string& parent_depth_id,
                                   std::string& err) {
     if (!g_subagent_enabled) { err = "субагенты выключены (/subagent on)"; return ""; }
+    subagent_prune_old();
     const int depth = subagent_depth_of(parent_depth_id) + 1;
-    if (depth > SUBAGENT_MAX_DEPTH) {
-        err = "предел глубины субагентов (" + std::to_string(SUBAGENT_MAX_DEPTH) + ")";
+    if (depth > G.sub_max_depth) {
+        err = "предел глубины субагентов (" + std::to_string(G.sub_max_depth) + ")";
         return "";
     }
     int running = 0;
     subagent_count_running(running);
-    if (running >= SUBAGENT_MAX_RUNNING) {
+    if (running >= G.sub_max_running) {
         err = "уже работают " + std::to_string(running) + " субагентов";
         return "";
     }
@@ -5904,13 +6084,38 @@ static std::string subagent_handle_blocks(const std::string& answer) {
     std::string out;
     const std::string FENCE(3, static_cast<char>(96));
     const std::string open_tag = FENCE + "subagent";
-    { std::ofstream dbg("/home/sw/tmp/subagent_debug.log", std::ios::app);
+    { const char* _h = getenv("HOME");
+      std::ofstream dbg(std::string(_h ? _h : "/tmp") + "/tmp/subagent_debug.log", std::ios::app);
       if (dbg) dbg << "[" << time(nullptr) << "] call size=" << answer.size()
                    << " tag=" << (answer.find(open_tag) != std::string::npos)
                    << " fire=" << G.fire << "\n"; }
+    // FIX(18.12): метку внутри bash/sh-блоков (примеры кода, heredoc) не ищем.
+    std::string scan = answer;
+    {
+        size_t p = 0;
+        while (p < scan.size()) {
+            size_t ts = scan.find(FENCE, p);
+            if (ts == std::string::npos) break;
+            size_t i = ts + 3;
+            while (i < scan.size() && (scan[i] == ' ' || scan[i] == '\t')) ++i;
+            std::string lang;
+            while (i < scan.size() && ((scan[i] >= 'a' && scan[i] <= 'z') || (scan[i] >= 'A' && scan[i] <= 'Z'))) {
+                lang.push_back(static_cast<char>(tolower(static_cast<unsigned char>(scan[i]))));
+                ++i;
+            }
+            if (lang == "bash" || lang == "sh") {
+                size_t ce = scan.find(FENCE, i);
+                if (ce == std::string::npos) break;
+                for (size_t k = ts; k < ce + 3 && k < scan.size(); ++k) scan[k] = ' ';
+                p = ce + 3;
+            } else {
+                p = ts + 3;
+            }
+        }
+    }
     size_t pos = 0;
     while (true) {
-        size_t ts = answer.find(open_tag, pos);
+        size_t ts = scan.find(open_tag, pos);
         if (ts == std::string::npos) break;
         size_t line_start = ts + open_tag.size();
         size_t nl = answer.find('\n', line_start);
@@ -5966,7 +6171,7 @@ static int subagent_headless(const std::string& dir) {
     setenv("SW_SUBAGENT_PARENT", g_subagent_self_id.c_str(), 1);
     std::string last_answer;
     int steps = 0;
-    const int MAX_SUB_STEPS = 24;
+    const int MAX_SUB_STEPS = G.sub_max_steps > 0 ? G.sub_max_steps : 24;
     while (steps++ < MAX_SUB_STEPS) {
         if (access((dir + "/cancel").c_str(), F_OK) == 0) {
             meta["status"] = "cancelled"; meta["updated_at"] = subagent_now_iso();
@@ -6136,7 +6341,7 @@ int main(int argc, char *argv[]) {
     }
 
     G.sys_prompt = load_system_prompt();
-    if (g_subagent_enabled) G.sys_prompt += subagent_prompt_suffix();
+    if (g_subagent_enabled) G.sys_prompt += subagent_prompt_suffix(G.sub_max_depth, G.sub_max_running, G.sub_max_steps);
     if (G.sys_prompt.empty()) {
         G.sys_prompt =
             "Работаешь с системой через bash-блоки (не tool-call), ведёшь память в файлах. Работай бережно.\n"
@@ -6908,6 +7113,7 @@ int main(int argc, char *argv[]) {
             std::string _sp = load_system_prompt();
             bool _sp_ok = !_sp.empty();
             if (_sp_ok) G.sys_prompt = _sp;
+            if (_sp_ok && g_subagent_enabled) G.sys_prompt += subagent_prompt_suffix(G.sub_max_depth, G.sub_max_running, G.sub_max_steps);
             G.messages.clear();
             G.messages.push_back({{"role", "system"}, {"content", G.sys_prompt}});
             G.total_prompt_tokens     = 0;
