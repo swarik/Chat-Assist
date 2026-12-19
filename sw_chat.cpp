@@ -30,6 +30,7 @@
 #include <memory>
 #include <iterator>
 #include <cstring>
+#include <cstdlib>
 #include <clocale>
 #include <readline/readline.h>
 #include <readline/history.h>
@@ -38,7 +39,7 @@
 
 using json = nlohmann::json;
 // ─────────────────────────── Версия ───────────────────────────
-#define APP_VERSION "1.4.95"
+#define APP_VERSION "1.4.96"
 
 
 // Emoji_Presentation: всегда отображается как emoji (ширина 2)
@@ -200,6 +201,8 @@ static std::string get_home_dir() {
 #define CMD_TIMEOUT         400
 #define MAX_CMD_OUTPUT      50000
 #define MAX_FILE_BYTES      200000
+#define MAX_IMG_BYTES       1500000
+#define IMG_MAXSIDE         1568
 #define MAX_MSG_CHARS       120000
 #define HISTORY_SAVE_EVERY  8
 #define MODELS_PAGE_SIZE    25
@@ -2551,7 +2554,7 @@ static char** cmd_completion(const char* text, int start, int end) {
     rl_attempted_completion_over = 1;
     std::vector<std::string> matches;
     std::string t(text);
-    static const std::vector<std::string> cmds = {"/help","/save","/load","/clear","/history","/delete","/retry","/tokens","/context","/model","/models","/apibase","/temp","/maxtokens","/reasoning","/system","/file","/autorun","/nores","/compact","/cost","/balance","/update","/about","/exit","/new","/list","/switch","/rename","/undo","/alias","/search","/export","/info","/dump","/voice","/speak","/listen","/FIRE","/time","/cls","/view_sc","/think","/debug"};
+    static const std::vector<std::string> cmds = {"/help","/save","/load","/clear","/history","/delete","/retry","/tokens","/context","/model","/models","/apibase","/temp","/maxtokens","/reasoning","/system","/file","/img","/autorun","/nores","/compact","/cost","/balance","/update","/about","/exit","/new","/list","/switch","/rename","/undo","/alias","/search","/export","/info","/dump","/voice","/speak","/listen","/FIRE","/time","/cls","/view_sc","/think","/debug"};
     
     try {
         if (start == 0) {
@@ -2904,6 +2907,164 @@ static int effective_max_tokens(const std::string& model) {
     return mt;
 }
 
+
+// ───────────────────── Картинки (/img, маркер [IMG: путь]) ─────────────────
+static std::string b64_encode(const std::string& in) {
+    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((in.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 2 < in.size()) {
+        unsigned v = (static_cast<unsigned char>(in[i]) << 16) |
+                     (static_cast<unsigned char>(in[i+1]) << 8) |
+                     static_cast<unsigned char>(in[i+2]);
+        out += T[(v >> 18) & 63]; out += T[(v >> 12) & 63];
+        out += T[(v >> 6) & 63];  out += T[v & 63];
+        i += 3;
+    }
+    if (i < in.size()) {
+        unsigned v = static_cast<unsigned char>(in[i]) << 16;
+        if (i + 1 < in.size()) v |= static_cast<unsigned char>(in[i+1]) << 8;
+        out += T[(v >> 18) & 63]; out += T[(v >> 12) & 63];
+        out += (i + 1 < in.size()) ? T[(v >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+static std::string detect_image_mime(const std::string& data) {
+    auto b = [&](size_t i) -> unsigned char { return i < data.size() ? static_cast<unsigned char>(data[i]) : 0; };
+    if (data.size() >= 3 && b(0)==0xFF && b(1)==0xD8) return "image/jpeg";
+    if (data.size() >= 8 && b(0)==0x89 && b(1)==0x50 && b(2)==0x4E && b(3)==0x47) return "image/png";
+    if (data.size() >= 6 && data.compare(0,4,"GIF8")==0) return "image/gif";
+    if (data.size() >= 12 && data.compare(0,4,"RIFF")==0 && data.compare(8,4,"WEBP")==0) return "image/webp";
+    if (data.size() >= 2 && b(0)=='B' && b(1)=='M') return "image/bmp";
+    return "";
+}
+
+static bool read_file_bytes(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) return false;
+    out.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return true;
+}
+
+// Путь → data URL для API. Большие/не-JPEG/PNG сжимаются через ffmpeg.
+static std::string image_to_data_url(const std::string& path_in, std::string* err_out = nullptr) {
+    std::string path = path_in;
+    if (!path.empty() && path[0] == '~') path = get_home_dir() + path.substr(1);
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err_out) *err_out = "файл не найден: " + path;
+        return "";
+    }
+    static std::mutex img_cache_mu;
+    static std::unordered_map<std::string,std::string> img_cache;
+    const std::string cache_key = path + "|" + std::to_string((long long)st.st_mtime) +
+                                  "|" + std::to_string((long long)st.st_size);
+    {
+        std::lock_guard<std::mutex> lk(img_cache_mu);
+        auto it = img_cache.find(cache_key);
+        if (it != img_cache.end()) return it->second;
+    }
+    std::string raw;
+    if (!read_file_bytes(path, raw) || raw.empty()) {
+        if (err_out) *err_out = "не удалось прочитать: " + path;
+        return "";
+    }
+    std::string mime = detect_image_mime(raw);
+    if (mime.empty()) {
+        if (err_out) *err_out = "не картинка (по сигнатуре): " + path;
+        return "";
+    }
+    bool need_convert = (mime != "image/jpeg" && mime != "image/png") ||
+                        raw.size() > static_cast<size_t>(MAX_IMG_BYTES);
+    if (!need_convert && raw.size() > 200000) {
+        std::string probe = "ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:nk=1 "
+                            + shell_escape(path) + " 2>/dev/null";
+        FILE* fp = popen(probe.c_str(), "r");
+        if (fp) {
+            char buf[128] = {0};
+            if (fgets(buf, sizeof buf, fp)) {
+                int w = 0, h = 0;
+                if (sscanf(buf, "%d,%d", &w, &h) == 2 &&
+                    (w > IMG_MAXSIDE || h > IMG_MAXSIDE)) need_convert = true;
+            }
+            pclose(fp);
+        }
+    }
+    if (need_convert) {
+        std::string tmp_path = get_home_dir() + "/tmp/.swimg_" + std::to_string(getpid()) + "_" +
+                               std::to_string(static_cast<long>(time(nullptr))) + ".jpg";
+        std::string cmd = "ffmpeg -y -v error -i " + shell_escape(path) +
+                          " -vf \"scale='min(" + std::to_string(IMG_MAXSIDE) + ",iw)':'min(" +
+                          std::to_string(IMG_MAXSIDE) + ",ih)':force_original_aspect_ratio=decrease\" -q:v 4 " +
+                          shell_escape(tmp_path) + " 2>/dev/null";
+        FILE* fp = popen(cmd.c_str(), "r");
+        int rc = fp ? pclose(fp) : -1;
+        std::string conv;
+        if (rc == 0 && read_file_bytes(tmp_path, conv) && !conv.empty()) {
+            raw = conv; mime = "image/jpeg";
+        } else {
+            std::remove(tmp_path.c_str());
+            if (err_out) *err_out = "ffmpeg не смог сжать: " + path;
+            return "";
+        }
+        std::remove(tmp_path.c_str());
+    }
+    std::string _url = "data:" + mime + ";base64," + b64_encode(raw);
+    {
+        std::lock_guard<std::mutex> lk(img_cache_mu);
+        if (img_cache.size() > 32) img_cache.clear();
+        img_cache[cache_key] = _url;
+    }
+    return _url;
+}
+
+// Находит в тексте маркеры [IMG: путь] (так картинку можно приложить из bash-вывода).
+static void extract_img_markers(const std::string& text, std::vector<std::string>& out) {
+    size_t pos = 0;
+    while ((pos = text.find("[IMG:", pos)) != std::string::npos) {
+        size_t e = text.find("]", pos + 5);
+        if (e == std::string::npos) break;
+        std::string p = text.substr(pos + 5, e - pos - 5);
+        while (!p.empty() && (p.front()==' '||p.front()=='\t')) p.erase(0,1);
+        while (!p.empty() && (p.back()==' '||p.back()=='\t'||p.back()=='\r'||p.back()=='\n')) p.pop_back();
+        if (!p.empty()) out.push_back(p);
+        pos = e + 1;
+    }
+}
+
+// Собирает messages для OpenAI-совместимого API: сообщения с полем "images"
+// превращаются в content-массив [text, image_url...].
+static json build_openai_messages(const json& messages_out) {
+    json arr = json::array();
+    for (const auto& m : messages_out) {
+        bool has_imgs = m.contains("images") && m["images"].is_array() && !m["images"].empty();
+        if (!has_imgs) { arr.push_back(m); continue; }
+        std::string text;
+        if (m.contains("content") && m["content"].is_string())
+            text = m["content"].get<std::string>();
+        json parts = json::array();
+        parts.push_back({{"type","text"},{"text",text}});
+        for (const auto& pv : m["images"]) {
+            std::string p = pv.is_string() ? pv.get<std::string>() : std::string();
+            std::string err;
+            std::string url = image_to_data_url(p, &err);
+            if (!url.empty())
+                parts.push_back({{"type","image_url"},{"image_url",{{"url",url}}}});
+            else
+                parts.push_back({{"type","text"},{"text","[картинка недоступна: " + p +
+                                 (err.empty() ? "" : " (" + err + ")") + "]"}});
+        }
+        json nm;
+        nm["role"] = m.value("role", std::string("user"));
+        nm["content"] = parts;
+        arr.push_back(nm);
+    }
+    return arr;
+}
+
 static json make_model_request(const std::string& model,
                                const json& messages_out) {
     const ModelRouteProfile p = model_route_profile(model);
@@ -2950,7 +3111,7 @@ static json make_model_request(const std::string& model,
         return j;
     }
 
-    j["messages"] = messages_out;
+    j["messages"] = build_openai_messages(messages_out);
     if (p.send_temperature)
         j["temperature"] = G.temperature;
     if (!p.omit_max_tokens)
@@ -4072,7 +4233,15 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
         }
         // Отправляем результат bash модели
         std::string user_msg = "[Результат выполнения команды]:\n" + cmd_result;
-        G.messages.push_back({{"role", "user"}, {"content", clamp_message_content(user_msg)}});
+        {
+            json um;
+            um["role"] = "user";
+            um["content"] = clamp_message_content(user_msg);
+            std::vector<std::string> _imgs;
+            extract_img_markers(user_msg, _imgs);
+            if (!_imgs.empty()) um["images"] = _imgs;
+            G.messages.push_back(um);
+        }
 
         bool chain_aborted = false;
         std::string next = do_api_request(chain_aborted);
@@ -4142,8 +4311,16 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
             std::cout << C_YELLOW << "[bash chain прерван ошибкой API — остаток не отправлен]"
                       << C_RESET << std::endl;
         } else {
-            G.messages.push_back({{"role", "user"},
-                {"content", clamp_message_content(std::string("[Результат выполнения команды]:\n") + cmd_result)}});
+            {
+                std::string _t = std::string("[Результат выполнения команды]:\n") + cmd_result;
+                json um;
+                um["role"] = "user";
+                um["content"] = clamp_message_content(_t);
+                std::vector<std::string> _imgs;
+                extract_img_markers(_t, _imgs);
+                if (!_imgs.empty()) um["images"] = _imgs;
+                G.messages.push_back(um);
+            }
             std::cout << C_YELLOW << "[bash chain: достигнут лимит " << max_chain
                       << " шагов; последний результат сохранён в контексте — напиши «дальше»]"
                       << C_RESET << std::endl;
@@ -5091,7 +5268,7 @@ void print_help(bool full = false) {
             << "  /model /models     — модель; /models claude sonnet | /model N|имя\n"
             << "  /apibase [url]     — API base (E3)\n"
             << "  /temp /maxtokens /reasoning — параметры генерации\n"
-            << "  /file /save /load /history /clear /cls /view_sc /think /delete /retry\n"
+            << "  /file /img /save /load /history /clear /cls /view_sc /think /delete /retry\n"
             << "  /voice /speak /listen — голос (Termux API: STT+TTS)\n"
             << "  /autorun /nores /compact /dryrun /tokens /cost /balance\n"
             << "  /new /list /switch /rename /undo /alias /search /export\n"
@@ -5123,6 +5300,7 @@ void print_help(bool full = false) {
         << "  /reasoning [ур.]   — auto|low|medium|high|xhigh|max (если маршрут поддерживает)\n"
         << "  /system            — показать системный промпт\n"
         << "  /file <path> [msg] — загрузить файл и задать вопрос\n"
+        << "  /img <path> [вопрос] — приложить картинку (модель видит её напрямую)\n"
         << "  /voice             — вкл/выкл голосовой режим (инверсия)\n"
         << "  /voice on|off|in|out — вкл всё / выкл всё / только ввод / только озвучка\n"
         << "  /voice status      — показать настройки; /voice test [текст] — проверка звука\n"
@@ -5456,6 +5634,63 @@ void cmd_file(const std::string &arg) {
     push_undo_snapshot();
     G.messages.push_back({{"role", "user"}, {"content", msg}});
     // Делаем запрос к API
+    size_t msgs_before = G.messages.size() - 1;
+    bool aborted = false;
+    std::string response = do_api_request(aborted);
+    if (g_exit_requested) do_exit();
+    process_response(response, aborted, msgs_before);
+}
+
+
+// ─────────────────────────── /img ───────────────────────────
+void cmd_img(const std::string& arg) {
+    if (arg.empty()) {
+        std::cerr << C_RED << "[Использование: /img <путь> [вопрос]]" << C_RESET << std::endl;
+        return;
+    }
+    std::string path, question;
+    if (arg[0] == '"' || arg[0] == '\'') {
+        char quote = arg[0];
+        size_t end = arg.find(quote, 1);
+        if (end != std::string::npos) {
+            path = arg.substr(1, end - 1);
+            if (end + 1 < arg.size()) question = arg.substr(end + 1);
+        } else {
+            path = arg.substr(1);
+        }
+    } else {
+        size_t sp = arg.find(' ');
+        if (sp != std::string::npos) {
+            path = arg.substr(0, sp);
+            question = arg.substr(sp + 1);
+        } else {
+            path = arg;
+        }
+    }
+    while (!question.empty() && (question[0] == ' ' || question[0] == '\t')) question.erase(0, 1);
+    if (!path.empty() && path[0] == '~') path = get_home_dir() + path.substr(1);
+    {
+        char rpbuf[4096];
+        if (realpath(path.c_str(), rpbuf)) path = rpbuf;
+    }
+    std::string err;
+    std::string url = image_to_data_url(path, &err);
+    if (url.empty()) {
+        std::cerr << C_RED << "[Не удалось приложить картинку: "
+                  << (err.empty() ? path : err) << "]" << C_RESET << std::endl;
+        return;
+    }
+    std::string q = question.empty()
+        ? std::string("Опиши изображение: что на нём, детали, весь видимый текст.")
+        : question;
+    push_undo_snapshot();
+    json um;
+    um["role"] = "user";
+    um["content"] = q;
+    um["images"] = json::array({path});
+    G.messages.push_back(um);
+    std::cout << C_YELLOW << "[Картинка приложена: " << path
+              << " (" << url.size() << " байт data-url)]" << C_RESET << std::endl;
     size_t msgs_before = G.messages.size() - 1;
     bool aborted = false;
     std::string response = do_api_request(aborted);
@@ -6263,8 +6498,16 @@ static int subagent_headless(const std::string& dir) {
         }
         if (nb == 0 && combined.empty()) break;
         if (combined.empty()) break;
-        G.messages.push_back({{"role", "user"},
-                              {"content", "[Результат выполнения команды]:\n" + clamp_message_content(combined)}});
+        {
+            std::string _t = "[Результат выполнения команды]:\n" + clamp_message_content(combined);
+            json um;
+            um["role"] = "user";
+            um["content"] = _t;
+            std::vector<std::string> _imgs;
+            extract_img_markers(combined, _imgs);
+            if (!_imgs.empty()) um["images"] = _imgs;
+            G.messages.push_back(um);
+        }
     }
     // Дождаться фоновых детей (до 90 c), иначе их отчёты потеряются.
     for (int wait = 0; wait < 90; ++wait) {
@@ -6558,7 +6801,15 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         // In non-tty exec mode default compact-ish confirmations still apply unless autorun
-        G.messages.push_back({{"role", "user"}, {"content", clamp_message_content(message)}});
+        {
+            json um;
+            um["role"] = "user";
+            um["content"] = clamp_message_content(message);
+            std::vector<std::string> _imgs;
+            extract_img_markers(message, _imgs);
+            if (!_imgs.empty()) um["images"] = _imgs;
+            G.messages.push_back(um);
+        }
         size_t msgs_before = G.messages.size() - 1;
         bool aborted = false;
         std::string content;
@@ -7177,6 +7428,9 @@ int main(int argc, char *argv[]) {
         } else if (match_command(userAnswer, "/file")) {
             cmd_file(command_arg(userAnswer, "/file"));
             continue;
+        } else if (match_command(userAnswer, "/img")) {
+            cmd_img(command_arg(userAnswer, "/img"));
+            continue;
         } else if (match_command(userAnswer, "/models")) {
             cmd_models(command_arg(userAnswer, "/models"));
             continue;
@@ -7259,7 +7513,15 @@ int main(int argc, char *argv[]) {
             continue;
         } else {
             push_undo_snapshot();
-            G.messages.push_back({{"role", "user"}, {"content", clamp_message_content(userAnswer)}});
+            {
+                json um;
+                um["role"] = "user";
+                um["content"] = clamp_message_content(userAnswer);
+                std::vector<std::string> _imgs;
+                extract_img_markers(userAnswer, _imgs);
+                if (!_imgs.empty()) um["images"] = _imgs;
+                G.messages.push_back(um);
+            }
         }
 
         // ── API запрос ──
