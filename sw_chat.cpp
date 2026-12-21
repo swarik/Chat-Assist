@@ -39,7 +39,7 @@
 
 using json = nlohmann::json;
 // ─────────────────────────── Версия ───────────────────────────
-#define APP_VERSION "1.4.96"
+#define APP_VERSION "1.4.97"
 
 
 // Emoji_Presentation: всегда отображается как emoji (ширина 2)
@@ -326,7 +326,7 @@ struct ChatSession {
     int               sub_max_running          = SUBAGENT_MAX_RUNNING;
     int               sub_max_steps            = 24;
     int               sub_keep_days            = 7;   // чистить завершённые старше N дней
-    int               max_bash_chain           = 24;  // предел шагов bash-цепочки (18.12: было 7)
+    int               max_bash_chain           = 48;  // предел шагов bash-цепочки (20.12: было 24)
     std::string       reasoning_effort         = ""; // пусто=auto; low|medium|high|xhigh|max
     std::unordered_map<std::string, std::string> aliases;
 };
@@ -1243,8 +1243,97 @@ static int ask_yes_no(const char* prompt, bool allow_all = false) {
     return 0;
 }
 
+// ── Наблюдение за подозрительными ответами (DSML, сырой JSON и т.п.) ──
+// [20.12.2026] Перекрёстный контроль с Ледой: пишет в ~/tmp/dsml_watch.log,
+// Леда читает по ssh. Срабатывает на маркеры DSML, спецтокены, сырой JSON.
+struct SuspPat { const char* s; const char* name; };
+static const SuspPat kSuspBlock[] = {
+    {"<|", "спецтокен <|"},
+    {"invoke name=", "invoke"},
+    {"<invoke", "invoke-тег"},
+    {"parameter name=", "parameter"},
+    {"function_call", "function_call"},
+    {"antml", "antml"},
+    {"chat.completion", "сырой JSON (chat.completion)"},
+    {"\"choices\"", "сырой JSON (choices)"},
+    {"tool_calls", "tool_calls"}
+};
+static const int kSuspBlockN = (int)(sizeof(kSuspBlock) / sizeof(kSuspBlock[0]));
+
+static std::string collect_susp_hits(const std::string& text, const SuspPat* pats, int n) {
+    std::string hits;
+    for (int i = 0; i < n; ++i) {
+        if (text.find(pats[i].s) != std::string::npos) {
+            if (!hits.empty()) hits += ", ";
+            hits += pats[i].name;
+        }
+    }
+    return hits;
+}
+
+static void watch_suspicious_text(const std::string& text, const char* where) {
+    if (text.empty()) return;
+    static const SuspPat pats[] = {
+        {"DSML", "DSML"},
+        {"<|", "спецтокен <|"},
+        {"invoke name=", "invoke"},
+        {"<invoke", "invoke-тег"},
+        {"parameter name=", "parameter"},
+        {"function_call", "function_call"},
+        {"antml", "antml"},
+        {"chat.completion", "сырой JSON (chat.completion)"},
+        {"\"choices\"", "сырой JSON (choices)"},
+        {"tool_calls", "tool_calls"}
+    };
+    std::string hits = collect_susp_hits(text, pats, (int)(sizeof(pats) / sizeof(pats[0])));
+    if (hits.empty()) return;
+    // дедуп: тот же текст не пишем дважды (process_response + print_assistant_text)
+    unsigned long long hsh = 5381;
+    for (unsigned char c : text) hsh = ((hsh << 5) + hsh) ^ c;
+    static unsigned long long last_sig = 0;
+    unsigned long long sig = hsh ^ (static_cast<unsigned long long>(text.size()) << 32);
+    if (sig == last_sig) return;
+    last_sig = sig;
+
+    const char* h = getenv("HOME");
+    std::string logp = std::string(h ? h : "/tmp") + "/tmp/dsml_watch.log";
+    {
+        std::ofstream lf(logp, std::ios::app);
+        if (lf) {
+            time_t tt = time(nullptr); char tb[32];
+            strftime(tb, sizeof tb, "%F %T", localtime(&tt));
+            lf << tb << " [" << where << "] " << hits << " (" << text.size() << " B): ";
+            std::string frag = text.substr(0, 300);
+            for (char& c : frag) { if (c == '\n' || c == '\r') c = ' '; }
+            lf << frag << "\n";
+        }
+    }
+    // ротация: >2000 строк -> оставить последние 1000
+    {
+        std::ifstream rf(logp);
+        std::vector<std::string> lines;
+        std::string ln;
+        while (std::getline(rf, ln)) lines.push_back(ln);
+        rf.close();
+        if (lines.size() > 2000) {
+            std::ofstream wf(logp, std::ios::trunc);
+            if (wf) {
+                for (size_t i = lines.size() - 1000; i < lines.size(); ++i) wf << lines[i] << "\n";
+            }
+        }
+    }
+}
+
 static void print_assistant_text(const std::string& content, bool with_header = true) {
     if (content.empty()) return;
+    watch_suspicious_text(content, "print");
+    {
+        std::string _ph = collect_susp_hits(content, kSuspBlock, kSuspBlockN);
+        if (!_ph.empty()) {
+            std::cout << "\n" << C_BOLD << C_RED << "[Ассистент]: [вывод заблокирован: служебные маркеры (" << _ph << "); см. ~/tmp/dsml_watch.log]" << C_RESET << std::endl;
+            return;
+        }
+    }
     if (G.fire || is_compact()) {
         // FIRE и compact: без заголовка [Ассистент], но через render_markdown —
         // так markdown-таблицы адаптируются под ширину экрана.
@@ -2286,6 +2375,11 @@ static void load_config() {
             G.sub_keep_days = j["subagent_keep_days"].get<int>();
             if (G.sub_keep_days < 0) G.sub_keep_days = 0;
             if (G.sub_keep_days > 365) G.sub_keep_days = 365;
+        }
+        if(j.count("bash_chain_max") && j["bash_chain_max"].is_number_integer()) {
+            G.max_bash_chain = j["bash_chain_max"].get<int>();
+            if (G.max_bash_chain < 1) G.max_bash_chain = 1;
+            if (G.max_bash_chain > 200) G.max_bash_chain = 200;
         }
     } catch (const std::exception& e) {
         // Тихая потеря конфига — раньше пользователь не узнавал о поломке.
@@ -4033,8 +4127,15 @@ static void verify_output_visible(const std::string& content) {
 
 void process_response(const std::string &content_in, bool aborted, size_t msgs_before = 0) {
     if (content_in.empty()) return;
+    watch_suspicious_text(content_in, "resp");
     std::string _think_body = content_in;
     strip_think(_think_body, G.think);
+    {
+        std::string _bh = collect_susp_hits(_think_body, kSuspBlock, kSuspBlockN);
+        if (!_bh.empty()) {
+            _think_body = "[Ответ заблокирован: служебные маркеры (" + _bh + "). См. ~/tmp/dsml_watch.log — переотправь обычным текстом/bash-блоками.]";
+        }
+    }
     const std::string& content = _think_body;
     if (content.empty()) { inflight_clear(); return; }   // был только think — транзакция закрыта
 
@@ -4224,7 +4325,7 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
 
     // Цикл: если были bash-результаты, отправляем модели
     bool chain_error = false, chain_aborted_flag = false;
-    const int max_chain = (G.max_bash_chain > 0 ? G.max_bash_chain : 24);
+    const int max_chain = (G.max_bash_chain > 0 ? G.max_bash_chain : 48);
     for (int chain = 0; chain < max_chain && !cmd_result.empty(); ++chain) {
         // D8: chain progress
         if (!is_compact() && !G.fire) {
@@ -6588,6 +6689,15 @@ static std::string subagent_collect_reports(const std::string& parent_id) {
 }
 
 int main(int argc, char *argv[]) {
+    // [20.12.2026] самотест хука: sw_chat --watch-test "текст"
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "--watch-test") {
+            std::string t = (i + 1 < argc) ? argv[i + 1] : "";
+            watch_suspicious_text(t, "selftest");
+            std::cout << "[watch-test] ok, size=" << t.size() << std::endl;
+            return 0;
+        }
+    }
 
     std::setlocale(LC_ALL, "");
     {
