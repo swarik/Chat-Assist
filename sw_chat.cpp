@@ -4234,7 +4234,7 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
     {
         std::string _bh = collect_susp_hits(_think_body, kSuspBlock, kSuspBlockN);
         if (!_bh.empty()) {
-            _think_body = "[Ответ заблокирован: служебные маркеры (" + _bh + "). См. ~/tmp/dsml_watch.log — переотправь обычным текстом/bash-блоками.]";
+            _think_body = "[Ответ заблокирован: служебные маркеры. См. ~/tmp/dsml_watch.log — переотправь обычным текстом/bash-блоками.]";  // 23.12: без имён маркеров, чтобы не подкармливать контекст
         }
     }
     const std::string& content = _think_body;
