@@ -16,6 +16,7 @@
 #include <sys/types.h>
 #include <algorithm>
 #include <string>
+#include <regex>
 #include <vector>
 #include <signal.h>
 #include <sys/wait.h>
@@ -39,7 +40,7 @@
 
 using json = nlohmann::json;
 // ─────────────────────────── Версия ───────────────────────────
-#define APP_VERSION "1.4.97"
+#define APP_VERSION "1.4.98"
 
 
 // Emoji_Presentation: всегда отображается как emoji (ширина 2)
@@ -1149,6 +1150,8 @@ static void render_markdown(const std::string &text) {
 // но вызывается уже здесь.
 static bool atomic_write_file(const std::string& path, const std::string& data);
 
+static std::string junk_filter_text(const std::string &text);
+
 void save_history(bool silent = false) {
     try {
         json j = json::array();
@@ -1177,7 +1180,12 @@ bool load_history() {
         if (!j.is_array()) return false;
         std::vector<json> loaded;
         for (auto &m : j) {
-            if (m.is_object()) loaded.push_back(m);
+            if (m.is_object()) {
+                if (m.value("role", "") == "assistant" && m.contains("content") && m["content"].is_string()) {
+                    m["content"] = junk_filter_text(m["content"].get<std::string>());
+                }
+                loaded.push_back(m);
+            }
         }
         G.messages.swap(loaded);
         if (G.messages.empty() || G.messages[0].value("role", "") != "system") {
@@ -1241,6 +1249,98 @@ static int ask_yes_no(const char* prompt, bool allow_all = false) {
     if (allow_all && (ans == "a" || ans == "A" || ans == "в" || ans == "В" ||
                       ans == "все" || ans == "Все")) return 2;
     return 0;
+}
+
+// ── Фильтр хвостового мусора (23.12.2026) ──────────────────────────────
+// Модель через прокси иногда дописывает в конец строки мусор (</br>,
+// обрывки DSML-тегов). Клиент раньше исполнял его как часть команды
+// и сохранял в историю. Шаблоны — во внешнем файле ~/.config/sw_chat/junkfilter.txt:
+//   одна строка = один шаблон; '#' — комментарий;
+//   're:' — ECMAScript regex (std::regex), иначе литеральная подстрока.
+// Шаблон действует как СУФФИКС строки (перед \n или концом текста):
+// совпадение срезается, остальной текст строки не трогается.
+// Файл читается в --junk-test и при обработке ответа/истории — правится без пересборки.
+static std::vector<std::string> g_junk_literals;
+static std::vector<std::regex> g_junk_regexes;
+static bool g_junk_loaded = false;
+
+static std::string junk_filter_path() {
+    return get_home_dir() + "/.config/sw_chat/junkfilter.txt";
+}
+
+static void junk_filter_write_defaults(const std::string &path) {
+    std::ofstream f(path);
+    if (!f) return;
+    f << "# Фильтр хвостового мусора в ответах модели (sw_chat).\n"
+         "# Один шаблон в строке; '#' — комментарий; 're:' — ECMAScript regex, иначе литерал.\n"
+         "# Шаблон — суффикс строки: совпадение в конце строки срезается.\n"
+         "# Файл читается при старте/обработке ответа/истории и в --junk-test.\n"
+         "</br>\n"
+         "re:</[^>]{0,25}DSML[^>]{0,25}>\n";
+}
+
+static void junk_filter_load() {
+    if (g_junk_loaded) return;
+    g_junk_loaded = true;
+    std::string path = junk_filter_path();
+    {
+        std::ifstream chk(path);
+        if (!chk.good()) junk_filter_write_defaults(path);
+    }
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("re:", 0) == 0) {
+            try { g_junk_regexes.push_back(std::regex(line.substr(3))); } catch (...) {}
+        } else {
+            g_junk_literals.push_back(line);
+        }
+    }
+    if (g_junk_literals.empty() && g_junk_regexes.empty()) g_junk_literals.push_back("</br>");
+}
+
+static void junk_filter_line(std::string &line) {
+    for (int guard = 0; guard < 8; ++guard) {
+        size_t len = line.size();
+        while (len > 0 && (line[len-1] == ' ' || line[len-1] == '\t')) --len;
+        size_t cut = len;
+        for (const auto &lit : g_junk_literals) {
+            if (lit.size() <= cut && line.compare(cut - lit.size(), lit.size(), lit) == 0) { cut -= lit.size(); break; }
+        }
+        if (cut == len) {
+            std::string t = line.substr(0, len);
+            for (const auto &re : g_junk_regexes) {
+                // перебираем ВСЕ совпадения: годится только то, что кончается в конце строки
+                for (std::sregex_iterator it(t.begin(), t.end(), re), end; it != end; ++it) {
+                    const std::smatch &m = *it;
+                    size_t e = (size_t)m.position(0) + (size_t)m.length(0);
+                    if (e == len && m.length(0) > 0) { cut = (size_t)m.position(0); break; }
+                }
+                if (cut != len) break;
+            }
+        }
+        if (cut == len) break;
+        line.resize(cut);
+    }
+}
+
+static std::string junk_filter_text(const std::string &text) {
+    junk_filter_load();
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    while (true) {
+        size_t nl = text.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        junk_filter_line(line);
+        out += line;
+        if (nl == std::string::npos) break;
+        out += '\n';
+        pos = nl + 1;
+    }
+    return out;
 }
 
 // ── Наблюдение за подозрительными ответами (DSML, сырой JSON и т.п.) ──
@@ -4130,6 +4230,7 @@ void process_response(const std::string &content_in, bool aborted, size_t msgs_b
     watch_suspicious_text(content_in, "resp");
     std::string _think_body = content_in;
     strip_think(_think_body, G.think);
+    _think_body = junk_filter_text(_think_body);  // 23.12: срез хвостового мусора
     {
         std::string _bh = collect_susp_hits(_think_body, kSuspBlock, kSuspBlockN);
         if (!_bh.empty()) {
@@ -6695,6 +6796,11 @@ int main(int argc, char *argv[]) {
             std::string t = (i + 1 < argc) ? argv[i + 1] : "";
             watch_suspicious_text(t, "selftest");
             std::cout << "[watch-test] ok, size=" << t.size() << std::endl;
+            return 0;
+        }
+        if (std::string(argv[i]) == "--junk-test") {
+            std::string t = (i + 1 < argc) ? argv[i + 1] : "";
+            std::cout << junk_filter_text(t);
             return 0;
         }
     }
