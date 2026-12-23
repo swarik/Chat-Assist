@@ -274,6 +274,8 @@ static std::string SESSIONS_DIR;
 static std::string INFLIGHT_FILE;   // журнал незавершённого запроса
 
 // ─────────────────────────── Глобальное состояние ────────────
+static std::vector<std::string> default_stop_sequences();
+
 struct ChatSession {
     std::vector<json> messages;
     std::string       history_file;
@@ -329,6 +331,7 @@ struct ChatSession {
     int               sub_keep_days            = 7;   // чистить завершённые старше N дней
     int               max_bash_chain           = 48;  // предел шагов bash-цепочки (20.12: было 24)
     std::string       reasoning_effort         = ""; // пусто=auto; low|medium|high|xhigh|max
+    std::vector<std::string> stop_sequences = default_stop_sequences(); // 23.12: стоп-последовательности против мусора в генерации
     std::unordered_map<std::string, std::string> aliases;
 };
 
@@ -2396,6 +2399,7 @@ static void save_config() {
         j["think"]=G.think;
         j["debug_raw"]=G.debug_raw;
         j["reasoning_effort"]=G.reasoning_effort;
+        j["stop_sequences"]=G.stop_sequences;
         j["voice_in"]=G.voice_in; j["voice_out"]=G.voice_out;
         j["voice_lang"]=G.voice_lang; j["voice_region"]=G.voice_region;
         j["voice_variant"]=G.voice_variant; j["voice_engine"]=G.voice_engine;
@@ -2415,6 +2419,17 @@ static void save_config() {
                   << "]" << C_RESET << std::endl;
     }
 }
+static std::vector<std::string> default_stop_sequences() {
+    // 23.12.2026: модель иногда генерирует служебные tool-call токены — источник
+    // мусора в хвостах строк. Стоп-последовательности обрывают генерацию ДО их
+    // появления (проверено: API режет ответ на маркере). Это лечение причины.
+    return {
+        "\x3c\x7c\x44\x53\x4d\x4c\x7c\x3e",
+        "\xef\xbd\x9c\x44\x53\x4d\x4c",
+        "</br>"
+    };
+}
+
 static void load_config() {
     std::ifstream f(CONFIG_FILE);
     if (!f.is_open()) return;
@@ -2441,6 +2456,10 @@ static void load_config() {
         if(j.count("think")) G.think=j["think"];
         if(j.count("reasoning_effort") && j["reasoning_effort"].is_string())
             G.reasoning_effort = j["reasoning_effort"].get<std::string>();
+        if(j.count("stop_sequences") && j["stop_sequences"].is_array()) {
+            G.stop_sequences.clear();
+            for (auto &sv : j["stop_sequences"]) if (sv.is_string()) G.stop_sequences.push_back(sv.get<std::string>());
+        }
         if(j.count("voice_in")) G.voice_in=j["voice_in"];
         if(j.count("voice_out")) G.voice_out=j["voice_out"];
         if(j.count("voice_lang")    && j["voice_lang"].is_string())    G.voice_lang=j["voice_lang"];
@@ -3302,6 +3321,7 @@ static json make_model_request(const std::string& model,
             j["temperature"] = G.temperature;
         if (reasoning_effort_supported(p, G.reasoning_effort))
             j["reasoning_effort"] = G.reasoning_effort;
+        if (!G.stop_sequences.empty()) j["stop_sequences"] = G.stop_sequences;
         return j;
     }
 
@@ -3312,6 +3332,7 @@ static json make_model_request(const std::string& model,
         j["max_tokens"] = effective_max_tokens(model);
     if (reasoning_effort_supported(p, G.reasoning_effort))
         j["reasoning_effort"] = G.reasoning_effort;
+    if (!G.stop_sequences.empty()) j["stop"] = G.stop_sequences;
     return j;
 }
 
@@ -3321,6 +3342,8 @@ static json compatible_model_request(json j, int stage,
                                      ModelProtocol protocol) {
     j.erase("temperature");
     j.erase("reasoning_effort");
+    j.erase("stop");
+    j.erase("stop_sequences");
     if (protocol == ModelProtocol::Anthropic) {
         // У части старых Claude-маршрутов лимит ответа ниже общего. После -10003
         // последовательно уменьшаем output: 32K, 16K, 8K, 4K.
